@@ -44,6 +44,34 @@ export function chamaToCloudPayload(chama: Chama): Chama {
   return { ...chama };
 }
 
+/** Matches the server-side check in get_chama/put_chama (8 chars, no 0/O/1/I). */
+const SHARE_CODE_RE = /^[A-HJ-NP-Z2-9]{8}$/;
+
+export function normalizeShareCode(code: string): string {
+  return code.trim().toUpperCase();
+}
+
+export function isValidShareCode(code: string): boolean {
+  return SHARE_CODE_RE.test(normalizeShareCode(code));
+}
+
+type PutRow = { ok: boolean; rev: number | string | null };
+type GetRow = { payload: Chama | null; rev: number | string; updated_at: string | null };
+
+function buildPayload(chama: Chama, shareCode: string, rev: number): Chama {
+  return chamaToCloudPayload({
+    ...chama,
+    cloudShareCode: shareCode,
+    cloudRev: rev,
+    cloudSyncedAt: new Date().toISOString(),
+  });
+}
+
+/**
+ * Push local state. Existing codes use put_chama, an atomic compare-and-swap on rev:
+ * the write only lands if the cloud is still at the rev this device last saw,
+ * otherwise it is reported as a conflict (pull first). New groups use create_chama.
+ */
 export async function pushChamaToCloud(chama: Chama): Promise<CloudPushResult> {
   const sb = getSupabase();
   if (!sb) {
@@ -53,58 +81,50 @@ export async function pushChamaToCloud(chama: Chama): Promise<CloudPushResult> {
     };
   }
 
-  const shareCode = (chama.cloudShareCode || generateShareCode()).toUpperCase();
-  const nextRev = (chama.cloudRev || 0) + 1;
-  const payload = chamaToCloudPayload({
-    ...chama,
-    cloudShareCode: shareCode,
-    cloudRev: nextRev,
-    cloudSyncedAt: new Date().toISOString(),
-  });
+  const existingCode = chama.cloudShareCode ? normalizeShareCode(chama.cloudShareCode) : '';
+  if (existingCode && !isValidShareCode(existingCode)) {
+    return { ok: false, error: 'Invalid share code on this device' };
+  }
+  const localRev = Number(chama.cloudRev) || 0;
 
-  // If new code: insert. If existing: update only when rev matches (or first push).
-  const { data: existing, error: readErr } = await sb
-    .from('cloud_chamas')
-    .select('rev')
-    .eq('share_code', shareCode)
-    .maybeSingle();
-
-  if (readErr) return { ok: false, error: readErr.message };
-
-  if (!existing) {
-    const { error } = await sb.from('cloud_chamas').insert({
-      share_code: shareCode,
-      payload,
-      rev: nextRev,
-      updated_at: new Date().toISOString(),
+  if (existingCode && localRev >= 1) {
+    const nextRev = localRev + 1;
+    const { data, error } = await sb.rpc('put_chama', {
+      p_code: existingCode,
+      p_expected_rev: localRev,
+      p_payload: buildPayload(chama, existingCode, nextRev),
     });
     if (error) return { ok: false, error: error.message };
-    return { ok: true, shareCode, rev: nextRev };
-  }
-
-  const remoteRev = Number(existing.rev) || 0;
-  if (remoteRev > (chama.cloudRev || 0) && remoteRev !== nextRev - 1) {
-    // Remote is ahead — caller should pull first
-    if (remoteRev > chama.cloudRev) {
-      return {
-        ok: false,
-        error: `Remote is newer (rev ${remoteRev}). Pull first, then push.`,
-        conflict: true,
-      };
+    const row = (Array.isArray(data) ? data[0] : data) as PutRow | undefined;
+    if (row?.ok) return { ok: true, shareCode: existingCode, rev: Number(row.rev) || nextRev };
+    if (row?.rev == null) {
+      return { ok: false, error: 'No group found for this share code in the cloud.' };
     }
+    return {
+      ok: false,
+      error: `Remote changed (cloud rev ${row.rev}, this device rev ${localRev}). Pull first, then push.`,
+      conflict: true,
+    };
   }
 
-  const { error } = await sb
-    .from('cloud_chamas')
-    .update({
-      payload,
-      rev: nextRev,
-      updated_at: new Date().toISOString(),
-    })
-    .eq('share_code', shareCode);
-
-  if (error) return { ok: false, error: error.message };
-  return { ok: true, shareCode, rev: nextRev };
+  // First push: create. Reuse an existing code if the device has one but no rev yet;
+  // otherwise generate, retrying on the (very unlikely) collision.
+  const attempts = existingCode ? [existingCode] : [generateShareCode(), generateShareCode(), generateShareCode()];
+  for (const code of attempts) {
+    const { data, error } = await sb.rpc('create_chama', {
+      p_code: code,
+      p_payload: buildPayload(chama, code, 1),
+    });
+    if (error) return { ok: false, error: error.message };
+    if (data != null) return { ok: true, shareCode: code, rev: Number(data) || 1 };
+  }
+  return existingCode
+    ? {
+        ok: false,
+        error: 'That share code already exists in the cloud. Pull first, then push.',
+        conflict: true,
+      }
+    : { ok: false, error: 'Could not allocate a share code, try again.' };
 }
 
 export async function pullChamaFromCloud(shareCode: string): Promise<CloudPullResult> {
@@ -116,70 +136,79 @@ export async function pullChamaFromCloud(shareCode: string): Promise<CloudPullRe
     };
   }
 
-  const code = shareCode.trim().toUpperCase();
+  const code = normalizeShareCode(shareCode);
   if (!code) return { ok: false, error: 'Enter a share code' };
+  if (!isValidShareCode(code)) return { ok: false, error: 'Share codes are 8 letters/digits' };
 
-  const { data, error } = await sb
-    .from('cloud_chamas')
-    .select('payload, rev, updated_at')
-    .eq('share_code', code)
-    .maybeSingle();
+  const { data, error } = await sb.rpc('get_chama', { p_code: code });
 
   if (error) return { ok: false, error: error.message };
-  if (!data?.payload) return { ok: false, error: 'No group found for that code' };
+  const row = (Array.isArray(data) ? data[0] : data) as GetRow | undefined;
+  if (!row?.payload) return { ok: false, error: 'No group found for that code' };
 
-  const chama = data.payload as Chama;
+  const chama = row.payload;
   return {
     ok: true,
     chama: {
       ...chama,
       cloudShareCode: code,
-      cloudRev: Number(data.rev) || chama.cloudRev || 1,
-      cloudSyncedAt: data.updated_at || new Date().toISOString(),
+      cloudRev: Number(row.rev) || chama.cloudRev || 1,
+      cloudSyncedAt: row.updated_at || new Date().toISOString(),
     },
-    rev: Number(data.rev) || 1,
-    updatedAt: data.updated_at || '',
+    rev: Number(row.rev) || 1,
+    updatedAt: row.updated_at || '',
   };
 }
 
-/** Realtime subscription — returns unsubscribe. */
+const POLL_MS = 15_000;
+
+/**
+ * Change feed — returns unsubscribe.
+ * Direct table access (and so Realtime postgres_changes) is revoked for the anon key,
+ * so this polls the cheap get_chama_rev RPC and only fetches the full payload when
+ * the rev differs from `knownRev` / the last seen rev. Polling pauses while the tab is hidden.
+ */
 export function subscribeCloudChama(
   shareCode: string,
   onChange: (chama: Chama, rev: number) => void,
+  knownRev?: number,
 ): () => void {
   const sb = getSupabase();
-  if (!sb) return () => {};
+  const code = normalizeShareCode(shareCode);
+  if (!sb || !isValidShareCode(code)) return () => {};
 
-  const code = shareCode.trim().toUpperCase();
-  const channel = sb
-    .channel(`chama-${code}`)
-    .on(
-      'postgres_changes',
-      {
-        event: '*',
-        schema: 'public',
-        table: 'cloud_chamas',
-        filter: `share_code=eq.${code}`,
-      },
-      (payload) => {
-        const row = payload.new as { payload?: Chama; rev?: number } | null;
-        if (row?.payload) {
-          onChange(
-            {
-              ...row.payload,
-              cloudShareCode: code,
-              cloudRev: Number(row.rev) || row.payload.cloudRev || 1,
-              cloudSyncedAt: new Date().toISOString(),
-            },
-            Number(row.rev) || 1,
-          );
-        }
-      },
-    )
-    .subscribe();
+  let stopped = false;
+  let lastRev: number | null = knownRev ?? null;
+  let inFlight = false;
+
+  const tick = async () => {
+    if (stopped || inFlight) return;
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden') return;
+    inFlight = true;
+    try {
+      const { data, error } = await sb.rpc('get_chama_rev', { p_code: code });
+      if (stopped || error || data == null) return;
+      const rev = Number(data);
+      if (lastRev !== null && rev === lastRev) return;
+      lastRev = rev;
+      const res = await pullChamaFromCloud(code);
+      if (!stopped && res.ok) onChange(res.chama, res.rev);
+    } finally {
+      inFlight = false;
+    }
+  };
+
+  void tick();
+  const timer = setInterval(() => void tick(), POLL_MS);
+  const onVisible = () => {
+    if (document.visibilityState === 'visible') void tick();
+  };
+  if (typeof document !== 'undefined') document.addEventListener('visibilitychange', onVisible);
 
   return () => {
-    void sb.removeChannel(channel);
+    stopped = true;
+    clearInterval(timer);
+    if (typeof document !== 'undefined') document.removeEventListener('visibilitychange', onVisible);
   };
 }
 

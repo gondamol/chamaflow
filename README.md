@@ -26,7 +26,7 @@ npm run dev
 ## Cloud setup (optional)
 
 1. Create a free [Supabase](https://supabase.com) project  
-2. Run `supabase/schema.sql` in the SQL editor  
+2. Run `supabase/schema.sql` in the SQL editor (existing projects: run `supabase/migrations/20261218000000_lock_cloud_chamas.sql`)
 3. Copy `.env.example` → `.env.local`:
 
 ```bash

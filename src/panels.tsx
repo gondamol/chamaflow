@@ -67,7 +67,7 @@ export function CloudSyncPanel({
         onUpdate(chama.id, () => ({ ...remote, id: chama.id }));
         setFlash('Cloud update received from another device.');
       }
-    });
+    }, chama.cloudRev || undefined);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chama.cloudShareCode, chama.cloudRev, configured]);
 
@@ -491,6 +491,7 @@ export function PartnersView({
       accountRef: chama.mpesaAccountRef || chama.name.slice(0, 12),
       description: 'Chama contribution',
       tillOrShortcode: chama.mpesaPaybill || chama.mpesaTill,
+      shareCode: chama.cloudShareCode,
     });
     setBusy(false);
     if (!res.ok) {
