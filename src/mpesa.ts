@@ -11,7 +11,10 @@ export interface StkPushRequest {
   amount: number;
   accountRef?: string;
   description?: string;
+  /** Ignored by the server (receiving shortcode comes from env). */
   tillOrShortcode?: string;
+  /** Cloud share code; required by the server for live (non-demo) STK. */
+  shareCode?: string | null;
 }
 
 export interface StkPushResult {
@@ -64,6 +67,7 @@ export async function requestStkPush(req: StkPushRequest): Promise<StkPushResult
         accountRef: req.accountRef || 'ChamaFlow',
         description: req.description || 'Chama contribution',
         tillOrShortcode: req.tillOrShortcode || '',
+        shareCode: req.shareCode || '',
       }),
     });
 
