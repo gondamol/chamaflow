@@ -7,10 +7,11 @@ WhatsApp-native group trust software for informal African savings groups (chamas
 ## Features
 
 - Soft ledger: members, contributions, payouts, fines (local-first)
+- **Safe live board** (`#/b/<link>`): read-only board link that is not the group's password
 - **Public cycle board** + optional **live cloud board** (`#/live/CODE`)
 - **WhatsApp reminders** + payment claims (Nililipa)
 - **Merry-go-round** order, skip, cycle calendar
-- **Cloud multi-device** (Supabase) — treasurer + secretary share code
+- **Cloud multi-device** (Supabase): sign in by email code, invite people with roles (chair / treasurer / secretary / member), enforced by the database
 - **Table banking loans** — issue, guarantors, repayments, pot math
 - **M-Pesa STK / partners** — Till/Paybill labels + Daraja STK API (demo without secrets)
 - Treasurer landing, Free/Pro pricing, EN + Swahili CTA
@@ -28,38 +29,56 @@ npm run dev
 
 ## Cloud setup (optional)
 
-1. Create a free [Supabase](https://supabase.com) project  
-2. Run `supabase/schema.sql` in the SQL editor (existing projects: run `supabase/migrations/20261218000000_lock_cloud_chamas.sql`)
-3. Copy `.env.example` → `.env.local`:
+Full instructions (Supabase project, sign-in email, migrations in order, Vercel
+env vars, Daraja sandbox to production, go-live checklist): **[DEPLOY.md](DEPLOY.md)**.
+
+Short version for local development:
 
 ```bash
-VITE_SUPABASE_URL=https://xxx.supabase.co
-VITE_SUPABASE_ANON_KEY=eyJ...
+cp .env.example .env.local   # set VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY
+npm run dev
 ```
 
-4. Redeploy. Dashboard → **Enable cloud sync** → share the 8-char code with the secretary.
+Without Supabase the app is fully local (one phone). With Supabase:
+
+- **Share code only (old way):** anyone with the 8-character code can read and write the group.
+- **Protected group (recommended):** the treasurer signs in with an email code and taps
+  *Protect this group*. From then on only invited, signed-in people can open it, each with
+  a role, and the share code alone no longer works.
+
+| Role | Can do |
+|------|--------|
+| Chair | Everything, including giving roles and removing people |
+| Treasurer | All money entries and corrections, invite secretaries and members |
+| Secretary | Members, payment claims, cycle and schedule. No money entries |
+| Member | Read only: dashboard, own statement, history. Can pay their own contribution by M-Pesa prompt |
+
+The database enforces these roles and the ledger rules (money entries are never edited
+or deleted, every change has a history entry), not just the app.
 
 ## M-Pesa STK (optional)
 
-Set on **Vercel** (server-only — never `VITE_*`):
+Server-only Vercel env vars (never `VITE_*`): `MPESA_CONSUMER_KEY`, `MPESA_CONSUMER_SECRET`,
+`MPESA_SHORTCODE`, `MPESA_PASSKEY`, `MPESA_ENV`, `MPESA_CALLBACK_URL`, `MPESA_CALLBACK_TOKEN`,
+plus optional `MPESA_MAX_AMOUNT`, `MPESA_PARTY_B`, `MPESA_TRANSACTION_TYPE`,
+`SUPABASE_SERVICE_ROLE_KEY`. See DEPLOY.md.
 
-| Env | Purpose |
-|-----|---------|
-| `MPESA_CONSUMER_KEY` | Daraja consumer key |
-| `MPESA_CONSUMER_SECRET` | Daraja secret |
-| `MPESA_SHORTCODE` | Paybill / till shortcode |
-| `MPESA_PASSKEY` | STK passkey |
-| `MPESA_ENV` | `sandbox` or `production` |
-| `MPESA_CALLBACK_URL` | Optional HTTPS callback |
+Without them, STK runs in **demo mode** (no real charge). The treasurer always confirms
+the contribution; with the service key and callback token set, the M-Pesa receipt is shown
+to confirm against.
 
-Without these, STK runs in **demo mode** (no real charge). Soft-ledger confirm still required.
+## Tests
+
+```bash
+npm test                  # unit tests
+npm run test:db           # SQL rules in a throwaway Postgres container (Docker)
+npm run test:integration  # app ledger operations through the real SQL rules (Docker)
+```
 
 ## Deploy
 
-```bash
-npm run build
-vercel --prod
-```
+Merging to `master` deploys on Vercel. Apply database migrations **before** merging
+app changes that use them (see DEPLOY.md).
 
 ## Monetization
 

@@ -17,6 +17,8 @@ export interface StkPushRequest {
   tillOrShortcode?: string;
   /** Cloud share code; required by the server for live (non-demo) STK. */
   shareCode?: string | null;
+  /** Signed-in session token: required by the server for protected groups. */
+  authToken?: string | null;
 }
 
 export interface StkPushResult {
@@ -68,7 +70,10 @@ export async function requestStkPush(req: StkPushRequest): Promise<StkPushResult
   try {
     const res = await fetch('/api/mpesa/stk-push', {
       method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
+      headers: {
+        'Content-Type': 'application/json',
+        ...(req.authToken ? { Authorization: `Bearer ${req.authToken}` } : {}),
+      },
       body: JSON.stringify({
         phone: msisdn,
         amount: wholeAmount,

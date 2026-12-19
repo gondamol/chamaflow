@@ -21,14 +21,25 @@ import { contribution, makeChama } from './fixtures';
 class FakeCloud {
   rows = new Map<string, { payload: Chama; rev: number; lastPushId: string | null }>();
   v2 = true;
+  v3 = true;
+  /** v3 writes are refused with this database error (e.g. a ledger rule) */
+  refuseV3: { code: string; message: string } | null = null;
+  boards = new Map<string, unknown>();
   /** apply the next N calls, then fail as if the response was lost */
   dropResponses = 0;
   calls: string[] = [];
 
   rpc = async (fn: string, a: Record<string, unknown>): Promise<RpcResult> => {
     this.calls.push(fn);
-    if (!this.v2 && fn.endsWith('_v2')) {
+    if ((!this.v2 && fn.endsWith('_v2')) || (!this.v3 && fn.endsWith('_v3'))) {
       return { data: null, error: { code: 'PGRST202', message: `Could not find the function public.${fn}` } };
+    }
+    if (this.refuseV3 && fn.endsWith('_v3')) return { data: null, error: this.refuseV3 };
+    if (fn.endsWith('_v3')) {
+      this.boards.set(a.p_code as string, a.p_board);
+      const v2fn = fn.replace('_v3', '_v2');
+      this.calls.push(`(as ${v2fn})`);
+      return this.rpc(v2fn, a);
     }
     const result = this.exec(fn, a);
     if (this.dropResponses > 0) {
@@ -224,6 +235,48 @@ describe('cloud push outbox', () => {
     const local = applyAck({ ...makeChama(), name: 'v1 edit' }, created);
     expect(await pushChama(local, d)).toMatchObject({ ok: true, rev: 2 });
     expect(cloud.calls).toEqual(['create_chama_v2', 'create_chama', 'put_chama_v2', 'put_chama']);
+  });
+});
+
+describe('signed-in (v3) pushes', () => {
+  it('uses the v3 RPCs, sends the public board, and never uploads device-only fields', async () => {
+    const cloud = new FakeCloud();
+    const d = { ...deps(cloud), mode: 'v3' as const, board: { v: 1, name: 'Test Chama' }, displayName: 'Mary' };
+    const local = { ...makeChama(), cloudRole: 'treasurer' as const, cloudMemberRef: 'm', cloudBoardToken: 'b'.repeat(32) };
+    const first = await pushChama({ ...local, cloudRole: undefined, cloudMemberRef: undefined, cloudBoardToken: undefined }, d);
+    expect(first).toMatchObject({ ok: true, rev: 1 });
+    const res = await pushChama(applyAck({ ...local, name: 'edit' }, first), d);
+    expect(res).toMatchObject({ ok: true, rev: 2 });
+    expect(cloud.calls.filter((c) => c.endsWith('_v3'))).toEqual(['create_chama_v3', 'put_chama_v3']);
+    expect(cloud.boards.get('AAAAAAAA')).toEqual({ v: 1, name: 'Test Chama' });
+    const stored = cloud.rows.get('AAAAAAAA')!.payload as unknown as Record<string, unknown>;
+    expect(stored.cloudRole).toBeUndefined();
+    expect(stored.cloudMemberRef).toBeUndefined();
+    expect(stored.cloudBoardToken).toBeUndefined();
+  });
+
+  it('role fields do not count as unpushed changes', () => {
+    const synced = makeChama({ cloudShareCode: 'AAAAAAAA', cloudRev: 2 });
+    const clean = { ...synced, cloudSyncedFingerprint: chamaFingerprint(synced) };
+    expect(hasUnpushedChanges({ ...clean, cloudRole: 'chair', cloudBoardToken: 'x' })).toBe(false);
+  });
+
+  it('a database refusal (ledger rule / role) is final: not retryable, outbox cleared', async () => {
+    const cloud = new FakeCloud();
+    const d = { ...deps(cloud), mode: 'v3' as const };
+    const first = await pushChama(makeChama(), d);
+    cloud.refuseV3 = { code: '23514', message: 'contributions entry c1 was changed or removed. Corrections must be new reversing entries.' };
+    const res = await pushChama(applyAck({ ...makeChama(), name: 'x' }, first), d);
+    expect(res).toMatchObject({ ok: false, retryable: false, error: expect.stringMatching(/reversing entries/) });
+    expect(readOutbox(d.store, 'ch1')).toBeNull();
+  });
+
+  it('falls back to v2 when the accounts migration is not applied', async () => {
+    const cloud = new FakeCloud();
+    cloud.v3 = false;
+    const d = { ...deps(cloud), mode: 'v3' as const };
+    expect(await pushChama(makeChama(), d)).toMatchObject({ ok: true, rev: 1 });
+    expect(cloud.calls).toEqual(['create_chama_v3', 'create_chama_v2']);
   });
 });
 

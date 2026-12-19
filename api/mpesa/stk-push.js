@@ -3,10 +3,15 @@
  * Secrets via env only (never VITE_*).
  * Without Daraja credentials → demo mode JSON (no real prompt is sent).
  *
- * Abuse controls (the app has no user accounts):
- *  - Live STK requires a valid cloud share code. The server looks the chama up via the
- *    get_chama RPC (anon key, same access the app already has) and only allows phones
- *    that belong to a member of that chama. Unknown code/phone → 403.
+ * Abuse controls:
+ *  - Live STK requires a valid cloud share code. The database decides via the
+ *    stk_authorize RPC, called with the caller's own Supabase session token when sent:
+ *      protected groups:   signed-in officers may prompt any active member's phone,
+ *                          signed-in members only their own phone;
+ *      unprotected groups: the share code plus a member's phone (previous behaviour).
+ *    If the accounts migration is not applied yet, falls back to the get_chama lookup.
+ *  - When SUPABASE_SERVICE_ROLE_KEY is set, accepted prompts are recorded
+ *    (record_stk_request) so the callback result can be matched and shown to the treasurer.
  *  - Phone must be a Kenyan mobile MSISDN (2547XXXXXXXX / 2541XXXXXXXX).
  *  - Amount must be an integer in [1, MPESA_MAX_AMOUNT] (default 100000 KES).
  *  - PartyB / BusinessShortCode always come from env, never from the request body.
@@ -96,12 +101,71 @@ function clean(s, max) {
     .slice(0, max);
 }
 
-/** Returns the chama payload for a share code, null if not found. Throws on infra error. */
-async function lookupChama(code) {
-  const url = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim();
+function supabaseEnv() {
+  const url = (process.env.SUPABASE_URL || process.env.VITE_SUPABASE_URL || '').trim().replace(/\/$/, '');
   const key = (process.env.SUPABASE_ANON_KEY || process.env.VITE_SUPABASE_ANON_KEY || '').trim();
+  return { url, key };
+}
+
+const BEARER_RE = /^Bearer ([A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+)$/;
+
+/** The caller's Supabase access token (JWT) if they sent one. Verified by Supabase, not here. */
+function userToken(request) {
+  const m = BEARER_RE.exec(request.headers.get('authorization') || '');
+  return m ? m[1] : null;
+}
+
+/** `sub` of an access token that Supabase has already accepted (no signature check here). */
+function tokenSubject(token) {
+  try {
+    const payload = JSON.parse(Buffer.from(token.split('.')[1], 'base64url').toString('utf8'));
+    return typeof payload.sub === 'string' && /^[0-9a-f-]{36}$/i.test(payload.sub) ? payload.sub : null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * 'ok' or a refusal reason from the database. Throws on infra errors.
+ * Returns null if stk_authorize does not exist yet (accounts migration not applied).
+ */
+async function authorize(code, phone, token) {
+  const { url, key } = supabaseEnv();
   if (!url || !key) throw new Error('verification-not-configured');
-  const res = await fetch(`${url.replace(/\/$/, '')}/rest/v1/rpc/get_chama`, {
+  const res = await fetch(`${url}/rest/v1/rpc/stk_authorize`, {
+    method: 'POST',
+    headers: { apikey: key, Authorization: `Bearer ${token || key}`, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ p_code: code, p_msisdn: phone }),
+  });
+  if (res.status === 404) return null;
+  if (res.status === 401) return 'sign in again';
+  if (!res.ok) throw new Error(`verification-failed-${res.status}`);
+  const out = await res.json();
+  return typeof out === 'string' ? out : 'refused';
+}
+
+/** Best-effort: remember an accepted prompt so the callback result can be shown. */
+async function recordRequest(row) {
+  const { url } = supabaseEnv();
+  const service = (process.env.SUPABASE_SERVICE_ROLE_KEY || '').trim();
+  if (!url || !service) return;
+  try {
+    const res = await fetch(`${url}/rest/v1/rpc/record_stk_request`, {
+      method: 'POST',
+      headers: { apikey: service, Authorization: `Bearer ${service}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify(row),
+    });
+    if (!res.ok) console.error('[stk-push] record_stk_request failed:', res.status);
+  } catch (e) {
+    console.error('[stk-push] record_stk_request error:', e instanceof Error ? e.message : e);
+  }
+}
+
+/** Legacy check (accounts migration not applied): phone must be in the group's members. */
+async function lookupChama(code) {
+  const { url, key } = supabaseEnv();
+  if (!url || !key) throw new Error('verification-not-configured');
+  const res = await fetch(`${url}/rest/v1/rpc/get_chama`, {
     method: 'POST',
     headers: { apikey: key, Authorization: `Bearer ${key}`, 'Content-Type': 'application/json' },
     body: JSON.stringify({ p_code: code }),
@@ -137,7 +201,7 @@ export async function OPTIONS(request) {
   if (!ok) return new Response(null, { status: 403 });
   const headers = {
     'Access-Control-Allow-Methods': 'POST, OPTIONS',
-    'Access-Control-Allow-Headers': 'Content-Type',
+    'Access-Control-Allow-Headers': 'Content-Type, Authorization',
     'Access-Control-Max-Age': '600',
     Vary: 'Origin',
   };
@@ -205,25 +269,31 @@ export async function POST(request) {
     return json(429, { ok: false, error: 'Too many requests for this group, try again later', mode: 'live' }, origin);
   }
 
-  let chama;
+  const userJwt = userToken(request);
   try {
-    chama = await lookupChama(shareCode);
+    const verdict = await authorize(shareCode, phone, userJwt);
+    if (verdict === null) {
+      // Accounts migration not applied yet: previous member-phone check.
+      const chama = await lookupChama(shareCode);
+      if (!chama) {
+        return json(403, { ok: false, error: 'Unknown group share code', mode: 'live' }, origin);
+      }
+      const memberPhones = new Set(
+        (Array.isArray(chama.members) ? chama.members : []).map((m) => toMsisdn(m && m.phone)).filter(Boolean),
+      );
+      if (!memberPhones.has(phone)) {
+        return json(
+          403,
+          { ok: false, error: 'Phone is not a member of this group (push latest members to cloud first)', mode: 'live' },
+          origin,
+        );
+      }
+    } else if (verdict !== 'ok') {
+      return json(403, { ok: false, error: `Not allowed: ${verdict}`, mode: 'live' }, origin);
+    }
   } catch (e) {
     console.error('[stk-push] share code verification unavailable:', e instanceof Error ? e.message : e);
     return json(503, { ok: false, error: 'STK temporarily unavailable', mode: 'live' }, origin);
-  }
-  if (!chama) {
-    return json(403, { ok: false, error: 'Unknown group share code', mode: 'live' }, origin);
-  }
-  const memberPhones = new Set(
-    (Array.isArray(chama.members) ? chama.members : []).map((m) => toMsisdn(m && m.phone)).filter(Boolean),
-  );
-  if (!memberPhones.has(phone)) {
-    return json(
-      403,
-      { ok: false, error: 'Phone is not a member of this group (push latest members to cloud first)', mode: 'live' },
-      origin,
-    );
   }
   // Counted only after the code/member checks so strangers cannot burn a member's quota.
   const limited = phoneLimited();
@@ -262,7 +332,9 @@ export async function POST(request) {
         BusinessShortCode: shortcode,
         Password: password,
         Timestamp: ts,
-        TransactionType: 'CustomerPayBillOnline',
+        // Till (Buy Goods) numbers need CustomerBuyGoodsOnline with PartyB = till number.
+        TransactionType:
+          process.env.MPESA_TRANSACTION_TYPE === 'CustomerBuyGoodsOnline' ? 'CustomerBuyGoodsOnline' : 'CustomerPayBillOnline',
         Amount: amount,
         PartyA: phone,
         // Never take the receiving shortcode from the client.
@@ -286,6 +358,15 @@ export async function POST(request) {
         origin,
       );
     }
+
+    await recordRequest({
+      p_checkout_request_id: String(data.CheckoutRequestID || ''),
+      p_merchant_request_id: String(data.MerchantRequestID || ''),
+      p_code: shareCode,
+      p_msisdn: phone,
+      p_amount: amount,
+      p_requested_by: userJwt ? tokenSubject(userJwt) : null,
+    });
 
     return json(
       200,

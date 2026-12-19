@@ -41,13 +41,34 @@ export type PushDeps = {
   store: KeyValueStore;
   newPushId: () => string;
   newShareCode: () => string;
+  /**
+   * v3 = signed-in push to a protected group (create_chama_v3 / put_chama_v3,
+   * validated and audited by the database). v2 = share-code push (legacy,
+   * unprotected groups). Defaults to v2. If the v3 RPCs are not deployed, v3
+   * falls back to v2.
+   */
+  mode?: 'v2' | 'v3';
+  /** Public board snapshot stored next to the payload (v3 only; never contains the share code). */
+  board?: unknown;
+  /** Name recorded for the signed-in user when a protected group is created. */
+  displayName?: string;
 };
 
 const OUTBOX_PREFIX = 'chamaflow.outbox.';
 
 // ─── fingerprint: what "the same content" means for sync ───
 
-const CLOUD_FIELDS = new Set(['id', 'cloudShareCode', 'cloudRev', 'cloudSyncedAt', 'cloudSyncedFingerprint']);
+/** Device-local / cloud metadata: not part of "the same content", never uploaded as ledger. */
+const CLOUD_FIELDS = new Set([
+  'id',
+  'cloudShareCode',
+  'cloudRev',
+  'cloudSyncedAt',
+  'cloudSyncedFingerprint',
+  'cloudRole',
+  'cloudMemberRef',
+  'cloudBoardToken',
+]);
 
 export function stableStringify(value: unknown): string {
   if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null';
@@ -126,8 +147,13 @@ function isNetworkError(e: unknown): boolean {
 }
 
 function payloadFor(chama: Chama, code: string, rev: number, fingerprint: string): Chama {
+  // Role, linked member and board token belong to this device's signed-in user, not to the group.
+  const { cloudRole: _r, cloudMemberRef: _m, cloudBoardToken: _b, ...rest } = chama;
+  void _r;
+  void _m;
+  void _b;
   return {
-    ...chama,
+    ...rest,
     cloudShareCode: code,
     cloudRev: rev,
     cloudSyncedAt: new Date().toISOString(),
@@ -178,8 +204,25 @@ async function pushChamaInner(chama: Chama, deps: PushDeps, depth: number): Prom
   const nextRev = entry.baseRev + 1;
   const payload = payloadFor(chama, entry.code, nextRev, fingerprint);
 
-  const v2 =
-    entry.baseRev === 0
+  const v3 = deps.mode === 'v3';
+  const board = deps.board ?? null;
+  const v2 = v3
+    ? entry.baseRev === 0
+      ? await rpc('create_chama_v3', {
+          p_code: entry.code,
+          p_payload: payload,
+          p_push_id: entry.pushId,
+          p_board: board,
+          p_display_name: deps.displayName ?? null,
+        })
+      : await rpc('put_chama_v3', {
+          p_code: entry.code,
+          p_expected_rev: entry.baseRev,
+          p_payload: payload,
+          p_push_id: entry.pushId,
+          p_board: board,
+        })
+    : entry.baseRev === 0
       ? await rpc('create_chama_v2', { p_code: entry.code, p_payload: payload, p_push_id: entry.pushId })
       : await rpc('put_chama_v2', {
           p_code: entry.code,
@@ -188,8 +231,14 @@ async function pushChamaInner(chama: Chama, deps: PushDeps, depth: number): Prom
           p_push_id: entry.pushId,
         });
 
+  if (v3 && isMissingFunction(v2.error)) return pushChamaInner(chama, { ...deps, mode: 'v2' }, depth);
   if (isMissingFunction(v2.error)) return pushV1(chama, entry, payload, fingerprint, deps);
-  if (v2.error) return { ok: false, error: v2.error.message, retryable: true };
+  if (v2.error) {
+    // Database refused the content (ledger rule, role, history): not retryable as-is.
+    const refused = v2.error.code === '23514' || v2.error.code === '42501';
+    if (refused) clearOutbox(store, chama.id);
+    return { ok: false, error: v2.error.message, retryable: !refused };
+  }
 
   const row = firstRow<V2Row>(v2.data);
   if (row?.ok) {
