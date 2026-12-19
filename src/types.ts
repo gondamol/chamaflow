@@ -115,6 +115,8 @@ export interface Chama {
   cloudSyncedAt: string | null;
   /** Optimistic concurrency for cloud push */
   cloudRev: number;
+  /** Fingerprint of the ledger content last acknowledged by / pulled from the cloud */
+  cloudSyncedFingerprint?: string;
 }
 
 /** One row on the merry-go-round calendar. */

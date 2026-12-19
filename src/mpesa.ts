@@ -1,3 +1,5 @@
+import { toCents } from './money';
+
 /**
  * Bank-agnostic payment partners.
  * Real Daraja STK uses server secrets via /api/mpesa/stk-push.
@@ -53,9 +55,15 @@ export async function requestStkPush(req: StkPushRequest): Promise<StkPushResult
   if (!msisdn) {
     return { ok: false, mode: 'unavailable', error: 'Enter a valid Kenya phone (07… or 2547…)' };
   }
-  if (req.amount < 1) {
+  const cents = toCents(req.amount);
+  if (cents < 100) {
     return { ok: false, mode: 'unavailable', error: 'Amount must be at least 1' };
   }
+  if (cents % 100 !== 0) {
+    // Daraja STK only accepts whole shillings; never silently round a charge.
+    return { ok: false, mode: 'unavailable', error: 'M-Pesa amounts must be whole shillings' };
+  }
+  const wholeAmount = cents / 100;
 
   try {
     const res = await fetch('/api/mpesa/stk-push', {
@@ -63,7 +71,7 @@ export async function requestStkPush(req: StkPushRequest): Promise<StkPushResult
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({
         phone: msisdn,
-        amount: Math.round(req.amount),
+        amount: wholeAmount,
         accountRef: req.accountRef || 'ChamaFlow',
         description: req.description || 'Chama contribution',
         tillOrShortcode: req.tillOrShortcode || '',

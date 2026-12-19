@@ -1,5 +1,12 @@
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type { Chama } from './types';
+import {
+  chamaFingerprint,
+  pushChama,
+  type KeyValueStore,
+  type PushResult,
+  type RpcResult,
+} from './syncOutbox';
 
 const url = (import.meta.env.VITE_SUPABASE_URL as string | undefined)?.trim() || '';
 const anon = (import.meta.env.VITE_SUPABASE_ANON_KEY as string | undefined)?.trim() || '';
@@ -31,9 +38,7 @@ export function generateShareCode(): string {
   return out;
 }
 
-export type CloudPushResult =
-  | { ok: true; shareCode: string; rev: number }
-  | { ok: false; error: string; conflict?: boolean };
+export type CloudPushResult = PushResult;
 
 export type CloudPullResult =
   | { ok: true; chama: Chama; rev: number; updatedAt: string }
@@ -55,22 +60,40 @@ export function isValidShareCode(code: string): boolean {
   return SHARE_CODE_RE.test(normalizeShareCode(code));
 }
 
-type PutRow = { ok: boolean; rev: number | string | null };
 type GetRow = { payload: Chama | null; rev: number | string; updated_at: string | null };
 
-function buildPayload(chama: Chama, shareCode: string, rev: number): Chama {
-  return chamaToCloudPayload({
-    ...chama,
-    cloudShareCode: shareCode,
-    cloudRev: rev,
-    cloudSyncedAt: new Date().toISOString(),
-  });
+const memoryStore: KeyValueStore = (() => {
+  const m = new Map<string, string>();
+  return {
+    getItem: (k) => m.get(k) ?? null,
+    setItem: (k, v) => void m.set(k, v),
+    removeItem: (k) => void m.delete(k),
+  };
+})();
+
+function outboxStore(): KeyValueStore {
+  try {
+    if (typeof localStorage !== 'undefined') return localStorage;
+  } catch {
+    // private mode / blocked storage
+  }
+  return memoryStore;
+}
+
+function newPushId(): string {
+  if (typeof crypto.randomUUID === 'function') return crypto.randomUUID();
+  // Fallback for older WebViews without randomUUID (non-secure contexts).
+  const b = new Uint8Array(16);
+  crypto.getRandomValues(b);
+  b[6] = (b[6]! & 0x0f) | 0x40;
+  b[8] = (b[8]! & 0x3f) | 0x80;
+  const h = Array.from(b, (x) => x.toString(16).padStart(2, '0')).join('');
+  return `${h.slice(0, 8)}-${h.slice(8, 12)}-${h.slice(12, 16)}-${h.slice(16, 20)}-${h.slice(20)}`;
 }
 
 /**
- * Push local state. Existing codes use put_chama, an atomic compare-and-swap on rev:
- * the write only lands if the cloud is still at the rev this device last saw,
- * otherwise it is reported as a conflict (pull first). New groups use create_chama.
+ * Push local state through the retry-safe outbox (see syncOutbox.ts): atomic
+ * compare-and-swap on rev, idempotent per push id, marked synced only on ack.
  */
 export async function pushChamaToCloud(chama: Chama): Promise<CloudPushResult> {
   const sb = getSupabase();
@@ -80,51 +103,16 @@ export async function pushChamaToCloud(chama: Chama): Promise<CloudPushResult> {
       error: 'Add VITE_SUPABASE_URL and VITE_SUPABASE_ANON_KEY, then run supabase/schema.sql',
     };
   }
-
   const existingCode = chama.cloudShareCode ? normalizeShareCode(chama.cloudShareCode) : '';
   if (existingCode && !isValidShareCode(existingCode)) {
     return { ok: false, error: 'Invalid share code on this device' };
   }
-  const localRev = Number(chama.cloudRev) || 0;
-
-  if (existingCode && localRev >= 1) {
-    const nextRev = localRev + 1;
-    const { data, error } = await sb.rpc('put_chama', {
-      p_code: existingCode,
-      p_expected_rev: localRev,
-      p_payload: buildPayload(chama, existingCode, nextRev),
-    });
-    if (error) return { ok: false, error: error.message };
-    const row = (Array.isArray(data) ? data[0] : data) as PutRow | undefined;
-    if (row?.ok) return { ok: true, shareCode: existingCode, rev: Number(row.rev) || nextRev };
-    if (row?.rev == null) {
-      return { ok: false, error: 'No group found for this share code in the cloud.' };
-    }
-    return {
-      ok: false,
-      error: `Remote changed (cloud rev ${row.rev}, this device rev ${localRev}). Pull first, then push.`,
-      conflict: true,
-    };
-  }
-
-  // First push: create. Reuse an existing code if the device has one but no rev yet;
-  // otherwise generate, retrying on the (very unlikely) collision.
-  const attempts = existingCode ? [existingCode] : [generateShareCode(), generateShareCode(), generateShareCode()];
-  for (const code of attempts) {
-    const { data, error } = await sb.rpc('create_chama', {
-      p_code: code,
-      p_payload: buildPayload(chama, code, 1),
-    });
-    if (error) return { ok: false, error: error.message };
-    if (data != null) return { ok: true, shareCode: code, rev: Number(data) || 1 };
-  }
-  return existingCode
-    ? {
-        ok: false,
-        error: 'That share code already exists in the cloud. Pull first, then push.',
-        conflict: true,
-      }
-    : { ok: false, error: 'Could not allocate a share code, try again.' };
+  return pushChama(chama, {
+    rpc: (fn, args) => sb.rpc(fn, args) as unknown as PromiseLike<RpcResult>,
+    store: outboxStore(),
+    newPushId,
+    newShareCode: generateShareCode,
+  });
 }
 
 export async function pullChamaFromCloud(shareCode: string): Promise<CloudPullResult> {
@@ -154,6 +142,7 @@ export async function pullChamaFromCloud(shareCode: string): Promise<CloudPullRe
       cloudShareCode: code,
       cloudRev: Number(row.rev) || chama.cloudRev || 1,
       cloudSyncedAt: row.updated_at || new Date().toISOString(),
+      cloudSyncedFingerprint: chamaFingerprint(chama),
     },
     rev: Number(row.rev) || 1,
     updatedAt: row.updated_at || '',
