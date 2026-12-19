@@ -1,24 +1,36 @@
 import type { Chama, Loan, LoanRepayment, Member } from './types';
-import { potTotal, today, uid } from './lib';
+import { money, potTotalCents, today, uid } from './lib';
+import { type Cents, fromCents, percentOf, sumCents, toCents } from './money';
 
 export function activeLoans(chama: Chama): Loan[] {
   return (chama.loans || []).filter((l) => l.status === 'active');
 }
 
+export function loanBalanceCents(loan: Loan): Cents {
+  return Math.max(0, toCents(loan.totalDue) - toCents(loan.repaid));
+}
+
 export function loanBalance(loan: Loan): number {
-  return Math.max(0, loan.totalDue - loan.repaid);
+  return fromCents(loanBalanceCents(loan));
 }
 
 export function totalLoanOut(chama: Chama): number {
-  return activeLoans(chama).reduce((s, l) => s + loanBalance(l), 0);
+  return fromCents(sumCents(activeLoans(chama).map(loanBalanceCents)));
 }
 
 export function memberActiveLoans(chama: Chama, memberId: string): Loan[] {
   return activeLoans(chama).filter((l) => l.memberId === memberId);
 }
 
+/** Flat interest on the principal, rounded half-up to the cent (integer-cents math). */
 export function calcInterest(principal: number, ratePercent: number): number {
-  return Math.round(((principal * ratePercent) / 100) * 100) / 100;
+  return fromCents(percentOf(toCents(principal), ratePercent || 0));
+}
+
+/** principal + flat interest, exact to the cent. */
+export function calcTotalDue(principal: number, ratePercent: number): number {
+  const p = toCents(principal);
+  return fromCents(p + percentOf(p, ratePercent || 0));
 }
 
 export function issueLoan(
@@ -33,20 +45,26 @@ export function issueLoan(
   },
 ): { chama: Chama; error?: string; loan?: Loan } {
   if (!input.memberId) return { chama, error: 'Pick a member' };
-  if (input.principal <= 0) return { chama, error: 'Enter principal amount' };
-  const pot = potTotal(chama);
-  if (input.principal > pot) {
-    return { chama, error: `Pot only has enough for ${pot.toFixed(0)} — cannot lend ${input.principal}` };
+  const principalCents = toCents(input.principal);
+  if (principalCents <= 0) return { chama, error: 'Enter principal amount' };
+  const potCents = potTotalCents(chama);
+  if (principalCents > potCents) {
+    return {
+      chama,
+      error: `Pot only has enough for ${money(fromCents(potCents), chama.currency)} — cannot lend ${money(fromCents(principalCents), chama.currency)}`,
+    };
   }
 
-  const interestAmount = calcInterest(input.principal, input.interestRate);
+  const principal = fromCents(principalCents);
+  const interestCents = percentOf(principalCents, input.interestRate || 0);
+  const interestAmount = fromCents(interestCents);
   const loan: Loan = {
     id: uid('ln'),
     memberId: input.memberId,
-    principal: input.principal,
+    principal,
     interestRate: input.interestRate,
     interestAmount,
-    totalDue: input.principal + interestAmount,
+    totalDue: fromCents(principalCents + interestCents),
     repaid: 0,
     issuedAt: today(),
     dueDate: input.dueDate || today(),
@@ -74,12 +92,15 @@ export function repayLoan(
   const loan = (chama.loans || []).find((l) => l.id === input.loanId);
   if (!loan) return { chama, error: 'Loan not found' };
   if (loan.status !== 'active') return { chama, error: 'Loan is not active' };
-  if (input.amount <= 0) return { chama, error: 'Enter repayment amount' };
+  const amountCents = toCents(input.amount);
+  if (amountCents <= 0) return { chama, error: 'Enter repayment amount' };
 
-  const bal = loanBalance(loan);
-  const pay = Math.min(input.amount, bal);
-  const repaid = loan.repaid + pay;
-  const fullyPaid = repaid >= loan.totalDue - 0.001;
+  // Integer cents: no float drift and no 0.001 epsilon on "fully paid".
+  const payCents = Math.min(amountCents, loanBalanceCents(loan));
+  const repaidCents = toCents(loan.repaid) + payCents;
+  const fullyPaid = repaidCents >= toCents(loan.totalDue);
+  const pay = fromCents(payCents);
+  const repaid = fromCents(repaidCents);
 
   const repayment: LoanRepayment = {
     id: uid('lr'),

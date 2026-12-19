@@ -67,6 +67,7 @@ import { loanSummary } from './loans';
 import { CloudSyncPanel, LoansView, PartnersView } from './panels';
 import { jsPDF } from 'jspdf';
 import autoTable from 'jspdf-autotable';
+import { fromCents, parseAmountInput, sumAmounts } from './money';
 
 type View = 'home' | 'chama' | 'members' | 'contribute' | 'payout' | 'statement' | 'loans' | 'partners';
 
@@ -825,7 +826,7 @@ function ChamaDash({
               onChange={(e) =>
                 onUpdate(chama.id, (c) => ({
                   ...c,
-                  contributionAmount: Number(e.target.value) || 0,
+                  contributionAmount: parseAmountInput(e.target.value),
                 }))
               }
             />
@@ -1442,7 +1443,7 @@ function ContributeView({
       </div>
       <div className="field">
         <label>Amount</label>
-        <input type="number" value={amount} onChange={(e) => setAmount(Number(e.target.value) || 0)} />
+        <input type="number" value={amount} onChange={(e) => setAmount(parseAmountInput(e.target.value))} />
       </div>
       <div className="field">
         <label>M-Pesa confirmation code {mode === 'confirm' ? '(recommended)' : '(if they sent one)'}</label>
@@ -1523,7 +1524,7 @@ function PayoutView({
       </div>
       <div className="field">
         <label>Amount</label>
-        <input type="number" value={amount} onChange={(e) => setAmount(Number(e.target.value) || 0)} />
+        <input type="number" value={amount} onChange={(e) => setAmount(parseAmountInput(e.target.value))} />
       </div>
       <div className="field">
         <label>Note</label>
@@ -1566,7 +1567,7 @@ function FineForm({
       </div>
       <div className="field">
         <label>Amount</label>
-        <input type="number" value={amount} onChange={(e) => setAmount(Number(e.target.value) || 0)} />
+        <input type="number" value={amount} onChange={(e) => setAmount(parseAmountInput(e.target.value))} />
       </div>
       <div className="field" style={{ gridColumn: '1 / -1' }}>
         <label>Reason</label>
@@ -1598,15 +1599,13 @@ function FineForm({
 function StatementView({ chama }: { chama: Chama }) {
   const rows = useMemo(() => {
     return chama.members.map((m) => {
-      const paid = chama.contributions
-        .filter((c) => c.memberId === m.id)
-        .reduce((s, c) => s + c.amount, 0);
-      const received = chama.payouts
-        .filter((p) => p.memberId === m.id)
-        .reduce((s, p) => s + p.amount, 0);
-      const fines = chama.fines
-        .filter((f) => f.memberId === m.id)
-        .reduce((s, f) => s + f.amount, 0);
+      const paid = fromCents(
+        sumAmounts(chama.contributions.filter((c) => c.memberId === m.id), (c) => c.amount),
+      );
+      const received = fromCents(
+        sumAmounts(chama.payouts.filter((p) => p.memberId === m.id), (p) => p.amount),
+      );
+      const fines = fromCents(sumAmounts(chama.fines.filter((f) => f.memberId === m.id), (f) => f.amount));
       return { m, paid, received, fines };
     });
   }, [chama]);

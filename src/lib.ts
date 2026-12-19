@@ -9,6 +9,7 @@ import type {
   Member,
   PublicBoardSnapshot,
 } from './types';
+import { type Cents, formatCents, fromCents, sumAmounts, toCents } from './money';
 
 const KEY = 'chamaflow_v1';
 
@@ -27,12 +28,9 @@ export function nowIso() {
   return new Date().toISOString();
 }
 
+/** Format a major-unit amount via integer cents. */
 export function money(n: number, currency = 'KES') {
-  try {
-    return new Intl.NumberFormat('en-KE', { style: 'currency', currency }).format(n);
-  } catch {
-    return `${currency} ${n.toFixed(2)}`;
-  }
+  return formatCents(toCents(Number.isFinite(n) ? n : 0), currency);
 }
 
 export function load(): AppState {
@@ -306,21 +304,27 @@ export function isClaimed(c: Contribution): boolean {
 
 /** Confirmed contributions only — soft ledger truth for pot / paid counts. */
 export function memberPaidInCycle(chama: Chama, memberId: string, cycle: number) {
-  return chama.contributions
-    .filter((c) => c.memberId === memberId && c.cycle === cycle && isConfirmed(c))
-    .reduce((s, c) => s + c.amount, 0);
+  return fromCents(
+    sumAmounts(
+      chama.contributions.filter((c) => c.memberId === memberId && c.cycle === cycle && isConfirmed(c)),
+      (c) => c.amount,
+    ),
+  );
 }
 
 /** Amount in open "claims paid" for this cycle (not yet confirmed). */
 export function memberClaimedInCycle(chama: Chama, memberId: string, cycle: number) {
-  return chama.contributions
-    .filter((c) => c.memberId === memberId && c.cycle === cycle && isClaimed(c))
-    .reduce((s, c) => s + c.amount, 0);
+  return fromCents(
+    sumAmounts(
+      chama.contributions.filter((c) => c.memberId === memberId && c.cycle === cycle && isClaimed(c)),
+      (c) => c.amount,
+    ),
+  );
 }
 
 export function memberCycleStatus(chama: Chama, memberId: string): BoardMemberStatus {
   const paid = memberPaidInCycle(chama, memberId, chama.currentCycle);
-  if (paid >= chama.contributionAmount) return 'paid';
+  if (toCents(paid) >= toCents(chama.contributionAmount)) return 'paid';
   if (memberClaimedInCycle(chama, memberId, chama.currentCycle) > 0) return 'claimed';
   return 'pending';
 }
@@ -330,13 +334,17 @@ export function pendingClaims(chama: Chama, cycle = chama.currentCycle): Contrib
 }
 
 /** Soft ledger pot: contributions + fines + loan repayments − MGR payouts − loan disbursements. */
-export function potTotal(chama: Chama) {
-  const inAmt = chama.contributions.filter(isConfirmed).reduce((s, c) => s + c.amount, 0);
-  const repay = (chama.loanRepayments || []).reduce((s, r) => s + r.amount, 0);
-  const fines = (chama.fines || []).filter((f) => f.paid).reduce((s, f) => s + f.amount, 0);
-  const outAmt = (chama.payouts || []).reduce((s, c) => s + c.amount, 0);
-  const loanOut = (chama.loans || []).reduce((s, l) => s + l.principal, 0);
+export function potTotalCents(chama: Chama): Cents {
+  const inAmt = sumAmounts(chama.contributions.filter(isConfirmed), (c) => c.amount);
+  const repay = sumAmounts(chama.loanRepayments || [], (r) => r.amount);
+  const fines = sumAmounts((chama.fines || []).filter((f) => f.paid), (f) => f.amount);
+  const outAmt = sumAmounts(chama.payouts || [], (p) => p.amount);
+  const loanOut = sumAmounts(chama.loans || [], (l) => l.principal);
   return inAmt + fines + repay - outAmt - loanOut;
+}
+
+export function potTotal(chama: Chama) {
+  return fromCents(potTotalCents(chama));
 }
 
 export function confirmContribution(
@@ -470,7 +478,7 @@ export function swapPayoutOrder(chama: Chama, aId: string, bId: string): Chama {
 /** Not fully confirmed for this cycle (claims still count as unpaid for pot). */
 export function unpaidMembers(chama: Chama): Member[] {
   return chama.members.filter(
-    (m) => memberPaidInCycle(chama, m.id, chama.currentCycle) < chama.contributionAmount,
+    (m) => toCents(memberPaidInCycle(chama, m.id, chama.currentCycle)) < toCents(chama.contributionAmount),
   );
 }
 

@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   Cloud,
   CloudOff,
@@ -29,6 +29,7 @@ import {
 } from './cloud';
 import {
   activeLoans,
+  calcTotalDue,
   guarantorNames,
   issueLoan,
   loanBalance,
@@ -39,6 +40,8 @@ import {
   repayLoan,
 } from './loans';
 import { partnerLabel, paymentInstruction, requestStkPush, toMsisdn } from './mpesa';
+import { parseAmountInput } from './money';
+import { hasUnpushedChanges, shouldAutoApplyRemote } from './syncOutbox';
 
 type Updater = (id: string, fn: (c: Chama) => Chama) => void;
 
@@ -59,14 +62,25 @@ export function CloudSyncPanel({
   const [joinCode, setJoinCode] = useState('');
   const [copied, setCopied] = useState(false);
   const configured = isCloudConfigured();
+  // Latest local state for the poll callback (the effect closure would be stale).
+  const latest = useRef(chama);
+  latest.current = chama;
+  const unpushed = hasUnpushedChanges(chama);
 
   useEffect(() => {
     if (!chama.cloudShareCode || !configured) return;
-    return subscribeCloudChama(chama.cloudShareCode, (remote) => {
-      if ((remote.cloudRev || 0) > (chama.cloudRev || 0)) {
-        onUpdate(chama.id, () => ({ ...remote, id: chama.id }));
-        setFlash('Cloud update received from another device.');
+    return subscribeCloudChama(chama.cloudShareCode, (remote, rev) => {
+      const local = latest.current;
+      if (rev <= (Number(local.cloudRev) || 0)) return;
+      if (!shouldAutoApplyRemote(local, rev)) {
+        // Never silently discard edits this device has not pushed yet.
+        setFlash(
+          `Another device pushed rev ${rev}. You have unpushed changes here — push to see the conflict, or pull to take the cloud version.`,
+        );
+        return;
       }
+      onUpdate(chama.id, (c) => (shouldAutoApplyRemote(c, rev) ? { ...remote, id: chama.id } : c));
+      setFlash('Cloud update received from another device.');
     }, chama.cloudRev || undefined);
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [chama.cloudShareCode, chama.cloudRev, configured]);
@@ -79,18 +93,31 @@ export function CloudSyncPanel({
       setFlash(res.error);
       return;
     }
+    // Mark synced only now, after the server acknowledged. Record the fingerprint
+    // of the snapshot that was pushed: edits made meanwhile stay unpushed.
     onUpdate(chama.id, (c) => ({
       ...c,
       cloudShareCode: res.shareCode,
       cloudRev: res.rev,
       cloudSyncedAt: new Date().toISOString(),
+      cloudSyncedFingerprint: res.syncedFingerprint,
     }));
-    setFlash(`Synced to cloud. Share code: ${res.shareCode}`);
+    setFlash(
+      res.replayed
+        ? `Synced (recovered an earlier push whose reply was lost). Share code: ${res.shareCode}`
+        : `Synced to cloud. Share code: ${res.shareCode}`,
+    );
   };
 
   const pull = async () => {
     const code = (chama.cloudShareCode || joinCode).trim();
     if (!code) return setFlash('Enter a share code first.');
+    if (
+      hasUnpushedChanges(chama) &&
+      !confirm('This phone has changes that are not in the cloud yet. Pulling replaces them. Continue?')
+    ) {
+      return;
+    }
     setBusy(true);
     const res = await pullChamaFromCloud(code);
     setBusy(false);
@@ -149,7 +176,10 @@ export function CloudSyncPanel({
           </p>
         </div>
         {chama.cloudShareCode ? (
-          <span className="badge badge-ok">Code {chama.cloudShareCode}</span>
+          <span className={unpushed ? 'badge' : 'badge badge-ok'}>
+            Code {chama.cloudShareCode}
+            {unpushed ? ' · unpushed changes' : ''}
+          </span>
         ) : (
           <span className="badge">Local only</span>
         )}
@@ -312,7 +342,7 @@ export function LoansView({
           </div>
           <div className="field">
             <label>Principal (KES)</label>
-            <input type="number" value={principal} onChange={(e) => setPrincipal(Number(e.target.value) || 0)} />
+            <input type="number" value={principal} onChange={(e) => setPrincipal(parseAmountInput(e.target.value))} />
           </div>
           <div className="field">
             <label>Interest %</label>
@@ -339,7 +369,7 @@ export function LoansView({
           </div>
         </div>
         <p className="muted" style={{ fontSize: '0.88rem' }}>
-          Total due ≈ {money(principal + (principal * rate) / 100, chama.currency)} (principal + interest)
+          Total due {money(calcTotalDue(principal, rate), chama.currency)} (principal + interest)
         </p>
         <button type="button" className="btn btn-primary" onClick={issue} disabled={!chama.members.length}>
           Disburse from pot
@@ -368,7 +398,7 @@ export function LoansView({
                 <input
                   type="number"
                   value={repayAmount}
-                  onChange={(e) => setRepayAmount(Number(e.target.value) || 0)}
+                  onChange={(e) => setRepayAmount(parseAmountInput(e.target.value))}
                 />
               </div>
               <div className="field">
@@ -604,7 +634,7 @@ export function PartnersView({
           </div>
           <div className="field">
             <label>Amount</label>
-            <input type="number" value={amount} onChange={(e) => setAmount(Number(e.target.value) || 0)} />
+            <input type="number" value={amount} onChange={(e) => setAmount(parseAmountInput(e.target.value))} />
           </div>
         </div>
         <div className="toolbar">
