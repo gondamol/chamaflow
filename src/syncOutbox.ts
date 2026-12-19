@@ -49,7 +49,7 @@ const OUTBOX_PREFIX = 'chamaflow.outbox.';
 
 const CLOUD_FIELDS = new Set(['id', 'cloudShareCode', 'cloudRev', 'cloudSyncedAt', 'cloudSyncedFingerprint']);
 
-function stableStringify(value: unknown): string {
+export function stableStringify(value: unknown): string {
   if (value === null || typeof value !== 'object') return JSON.stringify(value) ?? 'null';
   if (Array.isArray(value)) return `[${value.map(stableStringify).join(',')}]`;
   const obj = value as Record<string, unknown>;

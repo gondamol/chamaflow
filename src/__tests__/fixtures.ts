@@ -29,6 +29,7 @@ export function makeChama(overrides: Partial<Chama> = {}): Chama {
     cloudShareCode: null,
     cloudSyncedAt: null,
     cloudRev: 0,
+    auditLog: [],
     ...overrides,
   } as Chama;
 }

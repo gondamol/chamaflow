@@ -31,14 +31,15 @@ import {
   activeLoans,
   calcTotalDue,
   guarantorNames,
-  issueLoan,
   loanBalance,
   loanSummary,
-  markLoanDefaulted,
   memberName,
   otherMembers,
-  repayLoan,
 } from './loans';
+import { defaultLoan, issueLoan, repayLoan, updateSettings } from './ledger';
+import type { Apply } from './LedgerViews';
+import { Field } from './LedgerViews';
+import { activeMembers } from './lib';
 import { partnerLabel, paymentInstruction, requestStkPush, toMsisdn } from './mpesa';
 import { parseAmountInput } from './money';
 import { hasUnpushedChanges, shouldAutoApplyRemote } from './syncOutbox';
@@ -248,18 +249,11 @@ export function CloudSyncPanel({
 
 /* ─── Table banking loans ─── */
 
-export function LoansView({
-  chama,
-  onUpdate,
-  setFlash,
-}: {
-  chama: Chama;
-  onUpdate: Updater;
-  setFlash: (s: string) => void;
-}) {
+export function LoansView({ chama, apply }: { chama: Chama; apply: Apply }) {
   const summary = loanSummary(chama);
   const pot = potTotal(chama);
-  const [memberId, setMemberId] = useState(chama.members[0]?.id || '');
+  const members = activeMembers(chama);
+  const [memberId, setMemberId] = useState(members[0]?.id || '');
   const [principal, setPrincipal] = useState(1000);
   const [rate, setRate] = useState(10);
   const [dueDate, setDueDate] = useState(today());
@@ -270,29 +264,25 @@ export function LoansView({
   const [repayCode, setRepayCode] = useState('');
 
   const issue = () => {
-    const res = issueLoan(chama, {
-      memberId,
-      principal,
-      interestRate: rate,
-      dueDate,
-      guarantorIds: guarantorId ? [guarantorId] : [],
-      note,
-    });
-    if (res.error) return alert(res.error);
-    onUpdate(chama.id, () => res.chama);
-    setFlash(`Loan issued to ${memberName(chama, memberId)}. Pot updated.`);
+    if (!confirm(`Disburse ${money(principal, chama.currency)} to ${memberName(chama, memberId)} from the pot? This is recorded permanently.`)) return;
+    apply(
+      (c, actor) =>
+        issueLoan(
+          c,
+          { memberId, principal, interestRate: rate, dueDate, guarantorIds: guarantorId ? [guarantorId] : [], note },
+          actor,
+        ),
+      `Loan issued to ${memberName(chama, memberId)}. Pot updated.`,
+    );
   };
 
   const repay = () => {
-    const res = repayLoan(chama, {
-      loanId: repayLoanId,
-      amount: repayAmount,
-      mpesaCode: repayCode,
-    });
-    if (res.error) return alert(res.error);
-    onUpdate(chama.id, () => res.chama);
-    setFlash('Repayment recorded — pot increased.');
-    setRepayCode('');
+    const loanId = activeLoans(chama).some((l) => l.id === repayLoanId) ? repayLoanId : activeLoans(chama)[0]?.id || '';
+    const ok = apply(
+      (c, actor) => repayLoan(c, { loanId, amount: repayAmount, mpesaCode: repayCode }, actor),
+      'Repayment recorded — pot increased.',
+    );
+    if (ok) setRepayCode('');
   };
 
   return (
@@ -331,9 +321,9 @@ export function LoansView({
         <h3>Issue loan</h3>
         <div className="grid-2">
           <div className="field">
-            <label>Borrower</label>
-            <select value={memberId} onChange={(e) => setMemberId(e.target.value)}>
-              {chama.members.map((m) => (
+            <label htmlFor="loan-borrower">Borrower</label>
+            <select id="loan-borrower" value={memberId} onChange={(e) => setMemberId(e.target.value)}>
+              {members.map((m) => (
                 <option key={m.id} value={m.id}>
                   {m.name}
                 </option>
@@ -341,20 +331,20 @@ export function LoansView({
             </select>
           </div>
           <div className="field">
-            <label>Principal (KES)</label>
-            <input type="number" value={principal} onChange={(e) => setPrincipal(parseAmountInput(e.target.value))} />
+            <label htmlFor="loan-principal">Principal ({chama.currency})</label>
+            <input id="loan-principal" type="number" inputMode="decimal" value={principal} onChange={(e) => setPrincipal(parseAmountInput(e.target.value))} />
           </div>
           <div className="field">
-            <label>Interest %</label>
-            <input type="number" value={rate} onChange={(e) => setRate(Number(e.target.value) || 0)} />
+            <label htmlFor="loan-rate">Interest % (flat, once)</label>
+            <input id="loan-rate" type="number" inputMode="decimal" value={rate} onChange={(e) => setRate(Number(e.target.value) || 0)} />
           </div>
           <div className="field">
-            <label>Due date</label>
-            <input type="date" value={dueDate} onChange={(e) => setDueDate(e.target.value)} />
+            <label htmlFor="loan-due">Due date</label>
+            <input id="loan-due" type="date" value={dueDate} onChange={(e) => setDueDate(e.target.value)} />
           </div>
           <div className="field">
-            <label>Guarantor (optional)</label>
-            <select value={guarantorId} onChange={(e) => setGuarantorId(e.target.value)}>
+            <label htmlFor="loan-guarantor">Guarantor (optional)</label>
+            <select id="loan-guarantor" value={guarantorId} onChange={(e) => setGuarantorId(e.target.value)}>
               <option value="">— None —</option>
               {otherMembers(chama, memberId).map((m) => (
                 <option key={m.id} value={m.id}>
@@ -364,14 +354,14 @@ export function LoansView({
             </select>
           </div>
           <div className="field">
-            <label>Note</label>
-            <input value={note} onChange={(e) => setNote(e.target.value)} placeholder="Working capital…" />
+            <label htmlFor="loan-note">Note</label>
+            <input id="loan-note" value={note} onChange={(e) => setNote(e.target.value)} placeholder="Working capital…" />
           </div>
         </div>
         <p className="muted" style={{ fontSize: '0.88rem' }}>
           Total due {money(calcTotalDue(principal, rate), chama.currency)} (principal + interest)
         </p>
-        <button type="button" className="btn btn-primary" onClick={issue} disabled={!chama.members.length}>
+        <button type="button" className="btn btn-primary" onClick={issue} disabled={!members.length}>
           Disburse from pot
         </button>
       </div>
@@ -384,8 +374,8 @@ export function LoansView({
           <>
             <div className="grid-2">
               <div className="field">
-                <label>Loan</label>
-                <select value={repayLoanId} onChange={(e) => setRepayLoanId(e.target.value)}>
+                <label htmlFor="repay-loan">Loan</label>
+                <select id="repay-loan" value={repayLoanId} onChange={(e) => setRepayLoanId(e.target.value)}>
                   {activeLoans(chama).map((l) => (
                     <option key={l.id} value={l.id}>
                       {memberName(chama, l.memberId)} — bal {money(loanBalance(l), chama.currency)}
@@ -394,16 +384,19 @@ export function LoansView({
                 </select>
               </div>
               <div className="field">
-                <label>Amount</label>
+                <label htmlFor="repay-amount">Amount</label>
                 <input
+                  id="repay-amount"
                   type="number"
+                  inputMode="decimal"
                   value={repayAmount}
                   onChange={(e) => setRepayAmount(parseAmountInput(e.target.value))}
                 />
               </div>
               <div className="field">
-                <label>M-Pesa code</label>
+                <label htmlFor="repay-code">M-Pesa code</label>
                 <input
+                  id="repay-code"
                   value={repayCode}
                   onChange={(e) => setRepayCode(e.target.value.toUpperCase())}
                   placeholder="Optional"
@@ -435,7 +428,7 @@ export function LoansView({
                 </tr>
               </thead>
               <tbody>
-                {(chama.loans || []).map((l) => (
+                {(chama.loans || []).filter((l) => !l.reversalOf).map((l) => (
                   <tr key={l.id}>
                     <td>
                       {memberName(chama, l.memberId)}
@@ -456,7 +449,7 @@ export function LoansView({
                         className={`badge ${
                           l.status === 'repaid'
                             ? 'badge-ok'
-                            : l.status === 'defaulted'
+                            : l.status === 'defaulted' || l.status === 'reversed'
                               ? 'badge-warn'
                               : l.dueDate < today()
                                 ? 'badge-warn'
@@ -473,7 +466,7 @@ export function LoansView({
                           className="btn btn-danger btn-sm"
                           onClick={() => {
                             if (!confirm('Mark defaulted?')) return;
-                            onUpdate(chama.id, (c) => markLoanDefaulted(c, l.id));
+                            apply((c, actor) => defaultLoan(c, l.id, actor), 'Loan marked defaulted.');
                           }}
                         >
                           Default
@@ -495,13 +488,17 @@ export function LoansView({
 
 export function PartnersView({
   chama,
-  onUpdate,
+  apply,
   setFlash,
 }: {
   chama: Chama;
-  onUpdate: Updater;
+  apply: Apply;
   setFlash: (s: string) => void;
 }) {
+  const [till, setTill] = useState(chama.mpesaTill);
+  const [paybill, setPaybill] = useState(chama.mpesaPaybill);
+  const [accountRef, setAccountRef] = useState(chama.mpesaAccountRef);
+  const labelsDirty = till !== chama.mpesaTill || paybill !== chama.mpesaPaybill || accountRef !== chama.mpesaAccountRef;
   const [phone, setPhone] = useState(chama.members[0]?.phone || '');
   const [amount, setAmount] = useState(chama.contributionAmount);
   const [memberId, setMemberId] = useState(chama.members[0]?.id || '');
@@ -509,7 +506,7 @@ export function PartnersView({
   const [busy, setBusy] = useState(false);
 
   const setPartner = (p: PaymentPartner) => {
-    onUpdate(chama.id, (c) => ({ ...c, paymentPartner: p }));
+    apply((c, actor) => updateSettings(c, { paymentPartner: p }, actor));
   };
 
   const sendStk = async () => {
@@ -575,31 +572,29 @@ export function PartnersView({
       <div className="card">
         <h3>Till / Paybill labels</h3>
         <div className="grid-2">
-          <div className="field">
-            <label>M-Pesa Till (Buy Goods)</label>
-            <input
-              value={chama.mpesaTill}
-              onChange={(e) => onUpdate(chama.id, (c) => ({ ...c, mpesaTill: e.target.value }))}
-              placeholder="123456"
-            />
-          </div>
-          <div className="field">
-            <label>Paybill</label>
-            <input
-              value={chama.mpesaPaybill}
-              onChange={(e) => onUpdate(chama.id, (c) => ({ ...c, mpesaPaybill: e.target.value }))}
-              placeholder="Optional"
-            />
-          </div>
-          <div className="field">
-            <label>Account / chama ref</label>
-            <input
-              value={chama.mpesaAccountRef}
-              onChange={(e) => onUpdate(chama.id, (c) => ({ ...c, mpesaAccountRef: e.target.value }))}
-              placeholder="e.g. UMOJA"
-            />
-          </div>
+          <Field label="M-Pesa Till (Buy Goods)">
+            {(id) => <input id={id} inputMode="numeric" value={till} onChange={(e) => setTill(e.target.value)} placeholder="123456" />}
+          </Field>
+          <Field label="Paybill">
+            {(id) => <input id={id} inputMode="numeric" value={paybill} onChange={(e) => setPaybill(e.target.value)} placeholder="Optional" />}
+          </Field>
+          <Field label="Account / chama ref">
+            {(id) => <input id={id} value={accountRef} onChange={(e) => setAccountRef(e.target.value)} placeholder="e.g. UMOJA" />}
+          </Field>
         </div>
+        <button
+          type="button"
+          className="btn btn-primary btn-sm"
+          disabled={!labelsDirty}
+          onClick={() =>
+            apply(
+              (c, actor) => updateSettings(c, { mpesaTill: till, mpesaPaybill: paybill, mpesaAccountRef: accountRef }, actor),
+              'Payment details saved.',
+            )
+          }
+        >
+          Save payment details
+        </button>
         <pre className="pay-instructions">{paymentInstruction(chama)}</pre>
       </div>
 

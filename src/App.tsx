@@ -9,7 +9,6 @@ import {
   FileText,
   Share2,
   MessageCircle,
-  Copy,
   Check,
   ChevronUp,
   ChevronDown,
@@ -25,14 +24,20 @@ import {
   HandCoins,
   Landmark,
   Cloud,
+  BookOpenCheck,
+  History,
+  UserMinus,
+  Pencil,
 } from 'lucide-react';
-import type { Chama, CycleFrequency, Fine, Member, Payout, PublicBoardSnapshot } from './types';
+import type { Chama, CycleFrequency, PublicBoardSnapshot } from './types';
 import {
   load,
   save,
   uid,
   today,
   money,
+  migrateState,
+  activeMembers,
   memberPaidInCycle,
   memberClaimedInCycle,
   memberCycleStatus,
@@ -50,11 +55,6 @@ import {
   decodeBoard,
   membersInPayoutOrder,
   hasReceivedThisRound,
-  movePayoutOrder,
-  skipNextPayout,
-  makeContribution,
-  confirmContribution,
-  rejectClaim,
   buildPayoutCalendar,
   receivedThisRoundSlots,
   formatMeetingDate,
@@ -65,11 +65,35 @@ import {
 import { pullChamaFromCloud } from './cloud';
 import { loanSummary } from './loans';
 import { CloudSyncPanel, LoansView, PartnersView } from './panels';
-import { jsPDF } from 'jspdf';
-import autoTable from 'jspdf-autotable';
-import { fromCents, parseAmountInput, sumAmounts } from './money';
+import { parseAmountInput } from './money';
+import { appendAudit, DEFAULT_ACTOR } from './audit';
+import {
+  type LedgerResult,
+  addMember,
+  advanceCycle,
+  changeOrder,
+  confirmClaim,
+  memberLeaves,
+  recordContribution,
+  recordFine,
+  recordPayout,
+  rejectContributionClaim,
+  updateMember,
+  updateSettings,
+} from './ledger';
+import { type Apply, BackupCard, Field, HistoryView, JournalView, StatementsView } from './LedgerViews';
 
-type View = 'home' | 'chama' | 'members' | 'contribute' | 'payout' | 'statement' | 'loans' | 'partners';
+type View =
+  | 'home'
+  | 'chama'
+  | 'members'
+  | 'contribute'
+  | 'payout'
+  | 'statement'
+  | 'ledger'
+  | 'history'
+  | 'loans'
+  | 'partners';
 
 export default function App() {
   const [route, setRoute] = useState(parseHashRoute);
@@ -328,13 +352,24 @@ function PublicBoardView({ board, live }: { board: PublicBoardSnapshot; live?: b
 function TreasurerApp() {
   const [state, setState] = useState(() => load());
   const [view, setView] = useState<View>('home');
-  const [flash, setFlash] = useState('');
+  const [flash, setFlashRaw] = useState('');
+  const [error, setError] = useState('');
+  const setFlash = (msg: string) => {
+    setError('');
+    setFlashRaw(msg);
+  };
 
   useEffect(() => {
     save(state);
   }, [state]);
 
+  useEffect(() => {
+    // Ask the browser not to evict this origin's storage under pressure: the ledger lives there.
+    void navigator.storage?.persist?.().catch(() => undefined);
+  }, []);
+
   const chama = state.chamas.find((c) => c.id === state.activeChamaId) || state.chamas[0];
+  const actor = state.actorName?.trim() || DEFAULT_ACTOR;
 
   const openChama = (id: string) => {
     setState((s) => ({ ...s, activeChamaId: id }));
@@ -348,19 +383,45 @@ function TreasurerApp() {
     }));
   };
 
+  /**
+   * Run an audited ledger operation on the active group. Validation runs on the
+   * state the user is looking at; the error (if any) is shown and nothing changes.
+   */
+  const apply: Apply = (fn, okMessage) => {
+    if (!chama) return false;
+    const res: LedgerResult = fn(chama, actor);
+    if (res.error) {
+      setFlashRaw('');
+      setError(res.error);
+      return false;
+    }
+    updateChama(chama.id, (c) => (c === chama ? res.chama : fn(c, actor).chama));
+    if (okMessage) setFlash(okMessage);
+    else setError('');
+    return true;
+  };
+
   const createChama = () => {
     const name = prompt('Chama name', 'New Chama');
     if (!name?.trim()) return;
-    const c: Chama = {
-      id: uid('ch'),
-      ...emptyChamaDefaults(name),
-      createdAt: new Date().toISOString(),
-    };
-    setState((s) => ({ chamas: [c, ...s.chamas], activeChamaId: c.id }));
+    const c: Chama = appendAudit(
+      {
+        id: uid('ch'),
+        ...emptyChamaDefaults(name),
+        createdAt: new Date().toISOString(),
+      },
+      { actor, action: 'chama.create', summary: `Created group ${name.trim()}` },
+    );
+    setState((s) => ({ ...s, chamas: [c, ...s.chamas], activeChamaId: c.id }));
     setView('chama');
   };
 
-  const importCloudChama = (remote: Chama) => {
+  const restoreChamas = (restored: Chama[]) => {
+    setState((s) => ({ ...s, chamas: [...restored, ...s.chamas], activeChamaId: restored[0]?.id ?? s.activeChamaId }));
+  };
+
+  const importCloudChama = (pulled: Chama) => {
+    const remote = migrateState({ chamas: [pulled], activeChamaId: null }).chamas[0]!;
     const c: Chama = { ...remote, id: remote.id || uid('ch') };
     setState((s) => {
       const exists = s.chamas.find(
@@ -373,7 +434,7 @@ function TreasurerApp() {
           activeChamaId: exists.id,
         };
       }
-      return { chamas: [c, ...s.chamas], activeChamaId: c.id };
+      return { ...s, chamas: [c, ...s.chamas], activeChamaId: c.id };
     });
     setView('chama');
   };
@@ -404,7 +465,13 @@ function TreasurerApp() {
                 <ArrowUpCircle size={14} /> Payout
               </button>
               <button type="button" className="btn btn-secondary btn-sm" onClick={() => setView('statement')}>
-                <FileText size={14} /> Statement
+                <FileText size={14} /> Statements
+              </button>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => setView('ledger')}>
+                <BookOpenCheck size={14} /> Ledger
+              </button>
+              <button type="button" className="btn btn-secondary btn-sm" onClick={() => setView('history')}>
+                <History size={14} /> History
               </button>
               <button type="button" className="btn btn-secondary btn-sm" onClick={() => setView('loans')}>
                 <HandCoins size={14} /> Loans
@@ -420,14 +487,26 @@ function TreasurerApp() {
         </nav>
       </header>
 
-      {flash && (
-        <div className="card flash-ok">
-          {flash}
-          <button type="button" className="btn btn-sm btn-secondary" style={{ marginLeft: 8 }} onClick={() => setFlash('')}>
-            OK
-          </button>
-        </div>
-      )}
+      <div aria-live="polite" role="status">
+        {flash && (
+          <div className="card flash-ok">
+            {flash}
+            <button type="button" className="btn btn-sm btn-secondary" style={{ marginLeft: 8 }} onClick={() => setFlash('')}>
+              OK
+            </button>
+          </div>
+        )}
+      </div>
+      <div aria-live="assertive" role="alert">
+        {error && (
+          <div className="card flash-error">
+            {error}
+            <button type="button" className="btn btn-sm btn-secondary" style={{ marginLeft: 8 }} onClick={() => setError('')}>
+              OK
+            </button>
+          </div>
+        )}
+      </div>
 
       {view === 'home' && (
         <HomeView
@@ -438,21 +517,31 @@ function TreasurerApp() {
           setFlash={setFlash}
         />
       )}
+      {view === 'home' && (
+        <BackupCard
+          state={state}
+          onRestore={restoreChamas}
+          actorName={state.actorName || ''}
+          setActorName={(name) => setState((s) => ({ ...s, actorName: name }))}
+          setFlash={setFlash}
+        />
+      )}
       {view !== 'home' && chama && (
         <>
           {view === 'chama' && (
             <ChamaDash
               chama={chama}
               onUpdate={updateChama}
+              apply={apply}
               setFlash={setFlash}
               onImportChama={importCloudChama}
             />
           )}
-          {view === 'members' && <MembersView chama={chama} onUpdate={updateChama} />}
+          {view === 'members' && <MembersView chama={chama} apply={apply} />}
           {view === 'contribute' && (
             <ContributeView
               chama={chama}
-              onUpdate={updateChama}
+              apply={apply}
               onDone={(kind) => {
                 setFlash(
                   kind === 'claim'
@@ -466,18 +555,18 @@ function TreasurerApp() {
           {view === 'payout' && (
             <PayoutView
               chama={chama}
-              onUpdate={updateChama}
+              apply={apply}
               onDone={() => {
                 setFlash('Payout recorded.');
                 setView('chama');
               }}
             />
           )}
-          {view === 'statement' && <StatementView chama={chama} />}
-          {view === 'loans' && <LoansView chama={chama} onUpdate={updateChama} setFlash={setFlash} />}
-          {view === 'partners' && (
-            <PartnersView chama={chama} onUpdate={updateChama} setFlash={setFlash} />
-          )}
+          {view === 'statement' && <StatementsView chama={chama} />}
+          {view === 'ledger' && <JournalView chama={chama} apply={apply} canEdit />}
+          {view === 'history' && <HistoryView chama={chama} />}
+          {view === 'loans' && <LoansView chama={chama} apply={apply} />}
+          {view === 'partners' && <PartnersView chama={chama} apply={apply} setFlash={setFlash} />}
         </>
       )}
     </div>
@@ -717,27 +806,34 @@ function HomeView({
 function ChamaDash({
   chama,
   onUpdate,
+  apply,
   setFlash,
   onImportChama,
 }: {
   chama: Chama;
   onUpdate: (id: string, fn: (c: Chama) => Chama) => void;
+  apply: Apply;
   setFlash: (s: string) => void;
   onImportChama: (c: Chama) => void;
 }) {
   const pot = potTotal(chama);
   const next = nextPayoutMember(chama);
   const loans = loanSummary(chama);
-  const paidCount = chama.members.filter(
-    (m) => memberPaidInCycle(chama, m.id, chama.currentCycle) >= chama.contributionAmount,
-  ).length;
+  const members = activeMembers(chama);
+  const paidCount = members.filter((m) => memberCycleStatus(chama, m.id) === 'paid').length;
   const unpaid = unpaidMembers(chama);
   const [copied, setCopied] = useState(false);
 
   const nextCycle = () => {
-    if (!confirm(`Start cycle ${chama.currentCycle + 1}?`)) return;
-    onUpdate(chama.id, (c) => ({ ...c, currentCycle: c.currentCycle + 1 }));
-    setFlash(`Cycle ${chama.currentCycle + 1} started. Share a fresh board link with members.`);
+    const open = unpaid.length;
+    if (
+      !confirm(
+        `Start cycle ${chama.currentCycle + 1}?` +
+          (open ? `\n\n${open} member(s) have not been confirmed for cycle ${chama.currentCycle}. Their unpaid amounts stay visible on their statements.` : ''),
+      )
+    )
+      return;
+    apply(advanceCycle, `Cycle ${chama.currentCycle + 1} started. Share a fresh board link with members.`);
   };
 
   const shareBoard = async () => {
@@ -774,7 +870,7 @@ function ChamaDash({
           <div className="stat">
             <div className="stat-label">Paid this cycle</div>
             <div className="stat-value">
-              {paidCount}/{chama.members.length}
+              {paidCount}/{members.length}
             </div>
           </div>
           <div className="stat stat-next">
@@ -782,6 +878,12 @@ function ChamaDash({
             <div className="stat-value" style={{ fontSize: '1.05rem' }}>{next?.name || '—'}</div>
           </div>
         </div>
+        {pot < 0 ? (
+          <p className="claim-hint" role="alert">
+            The pot is short by {money(-pot, chama.currency)}: a correction removed money that had already been paid out
+            or lent. Agree at the meeting how it will be recovered, then record it as a contribution or fine.
+          </p>
+        ) : null}
         {loans.activeCount > 0 || loans.outstanding > 0 ? (
           <p className="muted" style={{ margin: '0.65rem 0 0', fontSize: '0.9rem' }}>
             <HandCoins size={14} style={{ verticalAlign: 'middle' }} /> Loans out:{' '}
@@ -817,27 +919,8 @@ function ChamaDash({
           <button type="button" className="btn btn-secondary btn-sm" onClick={nextCycle}>
             Advance cycle
           </button>
-          <label className="btn btn-secondary btn-sm">
-            Contribution amount
-            <input
-              type="number"
-              style={{ width: 90, marginLeft: 8 }}
-              value={chama.contributionAmount}
-              onChange={(e) =>
-                onUpdate(chama.id, (c) => ({
-                  ...c,
-                  contributionAmount: parseAmountInput(e.target.value),
-                }))
-              }
-            />
-          </label>
-          <input
-            placeholder="M-Pesa Till / Paybill"
-            value={chama.mpesaTill}
-            onChange={(e) => onUpdate(chama.id, (c) => ({ ...c, mpesaTill: e.target.value }))}
-            style={{ border: '1px solid var(--line)', borderRadius: 8, padding: '0.4rem 0.6rem' }}
-          />
         </div>
+        <GroupSettings chama={chama} apply={apply} />
       </div>
 
       <CloudSyncPanel
@@ -847,9 +930,9 @@ function ChamaDash({
         setFlash={setFlash}
       />
 
-      <ClaimsQueueCard chama={chama} onUpdate={onUpdate} setFlash={setFlash} />
+      <ClaimsQueueCard chama={chama} apply={apply} />
 
-      <MerryGoRoundCard chama={chama} onUpdate={onUpdate} setFlash={setFlash} />
+      <MerryGoRoundCard chama={chama} apply={apply} />
 
       <div className="card">
         <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap', alignItems: 'flex-start' }}>
@@ -883,7 +966,7 @@ function ChamaDash({
               </tr>
             </thead>
             <tbody>
-              {chama.members.map((m) => {
+              {members.map((m) => {
                 const paid = memberPaidInCycle(chama, m.id, chama.currentCycle);
                 const claimed = memberClaimedInCycle(chama, m.id, chama.currentCycle);
                 const status = memberCycleStatus(chama, m.id);
@@ -929,19 +1012,19 @@ function ChamaDash({
                                     '',
                                   );
                                   if (code === null) return;
-                                  const c = makeContribution({
-                                    memberId: m.id,
-                                    amount: chama.contributionAmount,
-                                    cycle: chama.currentCycle,
-                                    mpesaCode: code,
-                                    note: 'Member claims paid (Nililipa)',
-                                    status: 'claimed',
-                                  });
-                                  onUpdate(chama.id, (ch) => ({
-                                    ...ch,
-                                    contributions: [c, ...ch.contributions],
-                                  }));
-                                  setFlash(
+                                  apply(
+                                    (ch, actor) =>
+                                      recordContribution(
+                                        ch,
+                                        {
+                                          memberId: m.id,
+                                          amount: ch.contributionAmount,
+                                          mpesaCode: code,
+                                          note: 'Member claims paid (Nililipa)',
+                                          status: 'claimed',
+                                        },
+                                        actor,
+                                      ),
                                     `Claim logged for ${m.name}. Confirm when you verify the M-Pesa code.`,
                                   );
                                 }}
@@ -966,15 +1049,7 @@ function ChamaDash({
   );
 }
 
-function ClaimsQueueCard({
-  chama,
-  onUpdate,
-  setFlash,
-}: {
-  chama: Chama;
-  onUpdate: (id: string, fn: (c: Chama) => Chama) => void;
-  setFlash: (s: string) => void;
-}) {
+function ClaimsQueueCard({ chama, apply }: { chama: Chama; apply: Apply }) {
   const claims = pendingClaims(chama);
   const [editingId, setEditingId] = useState<string | null>(null);
   const [codeDraft, setCodeDraft] = useState('');
@@ -1018,8 +1093,9 @@ function ClaimsQueueCard({
                 {c.note ? <div className="muted" style={{ fontSize: '0.85rem' }}>{c.note}</div> : null}
                 {isEditing ? (
                   <div className="field" style={{ marginTop: '0.5rem', marginBottom: 0 }}>
-                    <label>M-Pesa code</label>
+                    <label htmlFor={`code-${c.id}`}>M-Pesa code</label>
                     <input
+                      id={`code-${c.id}`}
                       value={codeDraft}
                       onChange={(e) => setCodeDraft(e.target.value.toUpperCase())}
                       placeholder="e.g. QH12ABCDE3"
@@ -1035,11 +1111,11 @@ function ClaimsQueueCard({
                       type="button"
                       className="btn btn-primary btn-sm"
                       onClick={() => {
-                        onUpdate(chama.id, (ch) =>
-                          confirmContribution(ch, c.id, { mpesaCode: codeDraft || c.mpesaCode }),
+                        const ok = apply(
+                          (ch, actor) => confirmClaim(ch, c.id, codeDraft || c.mpesaCode, actor),
+                          `${name} confirmed — pot updated.`,
                         );
-                        setEditingId(null);
-                        setFlash(`${name} confirmed — pot updated.`);
+                        if (ok) setEditingId(null);
                       }}
                     >
                       <ShieldCheck size={14} /> Confirm
@@ -1070,8 +1146,10 @@ function ClaimsQueueCard({
                       onClick={() => {
                         const reason = prompt('Reject reason (optional)', 'Could not verify M-Pesa code');
                         if (reason === null) return;
-                        onUpdate(chama.id, (ch) => rejectClaim(ch, c.id, reason || 'Rejected'));
-                        setFlash(`Claim for ${name} rejected.`);
+                        apply(
+                          (ch, actor) => rejectContributionClaim(ch, c.id, reason || 'Rejected', actor),
+                          `Claim for ${name} rejected.`,
+                        );
                       }}
                     >
                       <X size={14} /> Reject
@@ -1100,22 +1178,14 @@ function ClaimsQueueCard({
   );
 }
 
-function MerryGoRoundCard({
-  chama,
-  onUpdate,
-  setFlash,
-}: {
-  chama: Chama;
-  onUpdate: (id: string, fn: (c: Chama) => Chama) => void;
-  setFlash: (s: string) => void;
-}) {
+function MerryGoRoundCard({ chama, apply }: { chama: Chama; apply: Apply }) {
   const ordered = membersInPayoutOrder(chama);
   const next = nextPayoutMember(chama);
   const calendar = buildPayoutCalendar(chama, Math.max(ordered.length, 6));
   const receivedSlots = receivedThisRoundSlots(chama);
   const freq = (chama.cycleFrequency || 'weekly') as CycleFrequency;
 
-  if (chama.members.length === 0) {
+  if (ordered.length === 0) {
     return (
       <div className="card">
         <h3>Merry-go-round order</h3>
@@ -1142,8 +1212,7 @@ function MerryGoRoundCard({
           onClick={() => {
             if (!next) return;
             if (!confirm(`Skip ${next.name} this turn? They move after others still waiting.`)) return;
-            onUpdate(chama.id, (c) => skipNextPayout(c));
-            setFlash(`${next.name} skipped — next person updated.`);
+            apply((c, actor) => changeOrder(c, { kind: 'skip' }, actor), `${next.name} skipped — next person updated.`);
           }}
         >
           <SkipForward size={14} /> Skip next
@@ -1173,8 +1242,8 @@ function MerryGoRoundCard({
                   type="button"
                   className="btn btn-secondary btn-sm icon-btn"
                   disabled={i === 0}
-                  aria-label="Move up"
-                  onClick={() => onUpdate(chama.id, (c) => movePayoutOrder(c, m.id, -1))}
+                  aria-label={`Move ${m.name} up`}
+                  onClick={() => apply((c, actor) => changeOrder(c, { kind: 'move', memberId: m.id, dir: -1 }, actor))}
                 >
                   <ChevronUp size={16} />
                 </button>
@@ -1182,8 +1251,8 @@ function MerryGoRoundCard({
                   type="button"
                   className="btn btn-secondary btn-sm icon-btn"
                   disabled={i === ordered.length - 1}
-                  aria-label="Move down"
-                  onClick={() => onUpdate(chama.id, (c) => movePayoutOrder(c, m.id, 1))}
+                  aria-label={`Move ${m.name} down`}
+                  onClick={() => apply((c, actor) => changeOrder(c, { kind: 'move', memberId: m.id, dir: 1 }, actor))}
                 >
                   <ChevronDown size={16} />
                 </button>
@@ -1205,14 +1274,12 @@ function MerryGoRoundCard({
         </p>
         <div className="grid-2" style={{ marginBottom: '0.75rem' }}>
           <div className="field" style={{ marginBottom: 0 }}>
-            <label>Meeting frequency</label>
+            <label htmlFor="mgr-freq">Meeting frequency</label>
             <select
+              id="mgr-freq"
               value={freq}
               onChange={(e) =>
-                onUpdate(chama.id, (c) => ({
-                  ...c,
-                  cycleFrequency: e.target.value as CycleFrequency,
-                }))
+                apply((c, actor) => updateSettings(c, { cycleFrequency: e.target.value as CycleFrequency }, actor))
               }
             >
               <option value="weekly">Weekly</option>
@@ -1221,16 +1288,14 @@ function MerryGoRoundCard({
             </select>
           </div>
           <div className="field" style={{ marginBottom: 0 }}>
-            <label>Next meeting date</label>
+            <label htmlFor="mgr-date">Next meeting date</label>
             <input
+              id="mgr-date"
               type="date"
               value={(chama.nextMeetingDate || today()).slice(0, 10)}
-              onChange={(e) =>
-                onUpdate(chama.id, (c) => ({
-                  ...c,
-                  nextMeetingDate: e.target.value || today(),
-                }))
-              }
+              onChange={(e) => {
+                if (e.target.value) apply((c, actor) => updateSettings(c, { nextMeetingDate: e.target.value }, actor));
+              }}
             />
           </div>
         </div>
@@ -1271,76 +1336,189 @@ function MerryGoRoundCard({
   );
 }
 
-function MembersView({
-  chama,
-  onUpdate,
-}: {
-  chama: Chama;
-  onUpdate: (id: string, fn: (c: Chama) => Chama) => void;
-}) {
+function GroupSettings({ chama, apply }: { chama: Chama; apply: Apply }) {
+  const [open, setOpen] = useState(false);
+  const [name, setName] = useState(chama.name);
+  const [amount, setAmount] = useState(String(chama.contributionAmount));
+  const [till, setTill] = useState(chama.mpesaTill);
+  const [adminName, setAdminName] = useState(chama.adminName);
+  const [adminPhone, setAdminPhone] = useState(chama.adminPhone);
+
+  useEffect(() => {
+    setName(chama.name);
+    setAmount(String(chama.contributionAmount));
+    setTill(chama.mpesaTill);
+    setAdminName(chama.adminName);
+    setAdminPhone(chama.adminPhone);
+  }, [chama.name, chama.contributionAmount, chama.mpesaTill, chama.adminName, chama.adminPhone]);
+
+  if (!open) {
+    return (
+      <button type="button" className="btn btn-secondary btn-sm" style={{ marginTop: '0.6rem' }} onClick={() => setOpen(true)} aria-expanded={false}>
+        <Pencil size={14} /> Group settings
+      </button>
+    );
+  }
+  return (
+    <div className="settings-box" style={{ marginTop: '0.75rem' }}>
+      <div className="grid-2">
+        <Field label="Group name">{(id) => <input id={id} value={name} onChange={(e) => setName(e.target.value)} />}</Field>
+        <Field label={`Contribution per cycle (${chama.currency})`}>
+          {(id) => <input id={id} inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} />}
+        </Field>
+        <Field label="M-Pesa Till (Buy Goods)">{(id) => <input id={id} inputMode="numeric" value={till} onChange={(e) => setTill(e.target.value)} />}</Field>
+        <Field label="Treasurer / admin name">{(id) => <input id={id} value={adminName} onChange={(e) => setAdminName(e.target.value)} />}</Field>
+        <Field label="Treasurer / admin phone">{(id) => <input id={id} inputMode="tel" value={adminPhone} onChange={(e) => setAdminPhone(e.target.value)} />}</Field>
+      </div>
+      <p className="muted" style={{ fontSize: '0.85rem' }}>Changes are recorded in the group history with the old and new values.</p>
+      <div className="toolbar" style={{ marginBottom: 0 }}>
+        <button
+          type="button"
+          className="btn btn-primary btn-sm"
+          onClick={() => {
+            const ok = apply(
+              (c, actor) =>
+                updateSettings(
+                  c,
+                  { name, contributionAmount: parseAmountInput(amount), mpesaTill: till, adminName, adminPhone },
+                  actor,
+                ),
+              'Settings saved.',
+            );
+            if (ok) setOpen(false);
+          }}
+        >
+          Save settings
+        </button>
+        <button type="button" className="btn btn-secondary btn-sm" onClick={() => setOpen(false)}>
+          Cancel
+        </button>
+      </div>
+    </div>
+  );
+}
+
+function MembersView({ chama, apply }: { chama: Chama; apply: Apply }) {
   const [name, setName] = useState('');
   const [phone, setPhone] = useState('');
+  const [editing, setEditing] = useState<string | null>(null);
+  const [editName, setEditName] = useState('');
+  const [editPhone, setEditPhone] = useState('');
   const next = nextPayoutMember(chama);
+  const ordered = membersInPayoutOrder(chama);
+  const former = chama.members.filter((m) => m.leftAt);
 
   const add = () => {
-    if (!name.trim()) return;
-    const m: Member = {
-      id: uid('m'),
-      name: name.trim(),
-      phone: phone.trim(),
-      joinedAt: today(),
-    };
-    onUpdate(chama.id, (c) => ({
-      ...c,
-      members: [...c.members, m],
-      payoutOrder: [...(c.payoutOrder.length ? c.payoutOrder : c.members.map((x) => x.id)), m.id],
-    }));
-    setName('');
-    setPhone('');
+    const ok = apply((c, actor) => addMember(c, { name, phone }, actor), `${name.trim()} added.`);
+    if (ok) {
+      setName('');
+      setPhone('');
+    }
   };
 
   return (
     <div className="card">
       <h2>Members</h2>
-      <p className="muted">Phone is used for one-tap WhatsApp payment reminders.</p>
+      <p className="muted">Phone is used for one-tap WhatsApp payment reminders and statements.</p>
       <div className="grid-2">
-        <div className="field">
-          <label>Name</label>
-          <input value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Amina Wanjiku" />
-        </div>
-        <div className="field">
-          <label>Phone (WhatsApp)</label>
-          <input value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="07xx xxx xxx" />
-        </div>
+        <Field label="Name">
+          {(id) => <input id={id} value={name} onChange={(e) => setName(e.target.value)} placeholder="e.g. Amina Wanjiku" autoComplete="off" />}
+        </Field>
+        <Field label="Phone (WhatsApp)">
+          {(id) => <input id={id} inputMode="tel" value={phone} onChange={(e) => setPhone(e.target.value)} placeholder="07xx xxx xxx" autoComplete="off" />}
+        </Field>
       </div>
-      <button type="button" className="btn btn-primary" onClick={add}>
+      <button type="button" className="btn btn-primary" onClick={add} disabled={!name.trim()}>
         <Plus size={16} /> Add member
       </button>
       <div className="table-wrap" style={{ marginTop: '1rem' }}>
         <table>
           <thead>
             <tr>
-              <th>#</th>
-              <th>Name</th>
-              <th>Phone</th>
-              <th>Payout order</th>
+              <th scope="col">Payout order</th>
+              <th scope="col">Name</th>
+              <th scope="col">Phone</th>
+              <th scope="col"><span className="sr-only">Actions</span></th>
             </tr>
           </thead>
           <tbody>
-            {membersInPayoutOrder(chama).map((m, i) => (
-              <tr key={m.id} className={next?.id === m.id ? 'row-next' : undefined}>
-                <td>{i + 1}</td>
-                <td>
-                  {m.name}
-                  {next?.id === m.id ? <span className="badge badge-next">Next</span> : null}
-                </td>
-                <td>{m.phone || '—'}</td>
-                <td>{i + 1}</td>
-              </tr>
-            ))}
+            {ordered.map((m, i) =>
+              editing === m.id ? (
+                <tr key={m.id}>
+                  <td>{i + 1}</td>
+                  <td>
+                    <input aria-label="Name" value={editName} onChange={(e) => setEditName(e.target.value)} />
+                  </td>
+                  <td>
+                    <input aria-label="Phone" inputMode="tel" value={editPhone} onChange={(e) => setEditPhone(e.target.value)} />
+                  </td>
+                  <td>
+                    <div className="toolbar" style={{ marginBottom: 0, gap: 4 }}>
+                      <button
+                        type="button"
+                        className="btn btn-primary btn-sm"
+                        onClick={() => {
+                          if (apply((c, actor) => updateMember(c, m.id, { name: editName, phone: editPhone }, actor), 'Member updated.')) setEditing(null);
+                        }}
+                      >
+                        Save
+                      </button>
+                      <button type="button" className="btn btn-secondary btn-sm" onClick={() => setEditing(null)}>
+                        Cancel
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              ) : (
+                <tr key={m.id} className={next?.id === m.id ? 'row-next' : undefined}>
+                  <td>{i + 1}</td>
+                  <td>
+                    {m.name}
+                    {next?.id === m.id ? <span className="badge badge-next">Next</span> : null}
+                  </td>
+                  <td>{m.phone || '—'}</td>
+                  <td>
+                    <div className="toolbar" style={{ marginBottom: 0, gap: 4 }}>
+                      <button
+                        type="button"
+                        className="btn btn-secondary btn-sm"
+                        aria-label={`Edit ${m.name}`}
+                        onClick={() => {
+                          setEditing(m.id);
+                          setEditName(m.name);
+                          setEditPhone(m.phone);
+                        }}
+                      >
+                        <Pencil size={14} />
+                      </button>
+                      <button
+                        type="button"
+                        className="btn btn-danger btn-sm"
+                        aria-label={`${m.name} leaves the group`}
+                        onClick={() => {
+                          const reason = prompt(
+                            `${m.name} leaves the group?\n\nTheir history stays on statements; they leave the payout order. Reason (optional):`,
+                            '',
+                          );
+                          if (reason === null) return;
+                          apply((c, actor) => memberLeaves(c, m.id, reason, actor), `${m.name} marked as left.`);
+                        }}
+                      >
+                        <UserMinus size={14} />
+                      </button>
+                    </div>
+                  </td>
+                </tr>
+              ),
+            )}
           </tbody>
         </table>
       </div>
+      {former.length ? (
+        <p className="muted" style={{ marginTop: '0.75rem' }}>
+          Former members: {former.map((m) => `${m.name} (left ${m.leftAt})`).join(', ')}
+        </p>
+      ) : null}
       <p className="muted" style={{ marginTop: '0.75rem', marginBottom: 0 }}>
         Reorder on the Dashboard merry-go-round card (↑ ↓ / Skip next).
       </p>
@@ -1350,39 +1528,51 @@ function MembersView({
 
 function ContributeView({
   chama,
-  onUpdate,
+  apply,
   onDone,
 }: {
   chama: Chama;
-  onUpdate: (id: string, fn: (c: Chama) => Chama) => void;
+  apply: Apply;
   onDone: (kind: 'confirm' | 'claim') => void;
 }) {
   const unpaid = unpaidMembers(chama);
+  const members = activeMembers(chama);
   const [mode, setMode] = useState<'confirm' | 'claim'>('confirm');
-  const [memberId, setMemberId] = useState(unpaid[0]?.id || chama.members[0]?.id || '');
-  const [amount, setAmount] = useState(chama.contributionAmount);
+  const [memberId, setMemberId] = useState(unpaid[0]?.id || members[0]?.id || '');
+  const [amount, setAmount] = useState(String(chama.contributionAmount));
   const [mpesaCode, setMpesaCode] = useState('');
   const [note, setNote] = useState('');
 
   const saveContrib = () => {
-    if (!memberId) return alert('Add members first');
-    if (amount <= 0) return alert('Enter amount');
+    if (!memberId) return;
     const code = mpesaCode.trim().toUpperCase();
-    if (mode === 'confirm' && !code && !confirm('No M-Pesa code — confirm payment anyway?')) return;
-
-    const c = makeContribution({
-      memberId,
-      amount,
-      cycle: chama.currentCycle,
-      mpesaCode: code,
-      note:
-        note ||
-        (mode === 'claim' ? 'Member claims paid (Nililipa)' : code ? `M-Pesa ${code}` : 'Cash / confirmed'),
-      status: mode === 'claim' ? 'claimed' : 'confirmed',
-    });
-    onUpdate(chama.id, (ch) => ({ ...ch, contributions: [c, ...ch.contributions] }));
-    onDone(mode);
+    if (mode === 'confirm' && !code && !confirm('No M-Pesa code — confirm payment anyway (e.g. cash at the meeting)?')) return;
+    const ok = apply((c, actor) =>
+      recordContribution(
+        c,
+        {
+          memberId,
+          amount: parseAmountInput(amount),
+          mpesaCode: code,
+          note:
+            note ||
+            (mode === 'claim' ? 'Member claims paid (Nililipa)' : code ? `M-Pesa ${code}` : 'Cash / confirmed'),
+          status: mode === 'claim' ? 'claimed' : 'confirmed',
+        },
+        actor,
+      ),
+    );
+    if (ok) onDone(mode);
   };
+
+  if (members.length === 0) {
+    return (
+      <div className="card">
+        <h2>Record contribution</h2>
+        <p className="muted">Add members first.</p>
+      </div>
+    );
+  }
 
   return (
     <div className="card">
@@ -1426,42 +1616,46 @@ function ContributeView({
         </p>
       )}
 
-      <div className="field">
-        <label>Member</label>
-        <select value={memberId} onChange={(e) => setMemberId(e.target.value)}>
-          {chama.members.map((m) => {
-            const status = memberCycleStatus(chama, m.id);
-            const paid = memberPaidInCycle(chama, m.id, chama.currentCycle);
-            return (
-              <option key={m.id} value={m.id}>
-                {m.name} — {statusLabel(status)}
-                {paid > 0 ? ` (${money(paid, chama.currency)})` : ''}
-              </option>
-            );
-          })}
-        </select>
-      </div>
-      <div className="field">
-        <label>Amount</label>
-        <input type="number" value={amount} onChange={(e) => setAmount(parseAmountInput(e.target.value))} />
-      </div>
-      <div className="field">
-        <label>M-Pesa confirmation code {mode === 'confirm' ? '(recommended)' : '(if they sent one)'}</label>
-        <input
-          value={mpesaCode}
-          onChange={(e) => setMpesaCode(e.target.value.toUpperCase())}
-          placeholder="e.g. QH12ABCDE3"
-          autoCapitalize="characters"
-        />
-      </div>
-      <div className="field">
-        <label>Note (optional)</label>
-        <input
-          value={note}
-          onChange={(e) => setNote(e.target.value)}
-          placeholder={mode === 'claim' ? 'e.g. Sent screenshot on WhatsApp' : 'e.g. Cash at meeting'}
-        />
-      </div>
+      <Field label="Member">
+        {(id) => (
+          <select id={id} value={memberId} onChange={(e) => setMemberId(e.target.value)}>
+            {members.map((m) => {
+              const status = memberCycleStatus(chama, m.id);
+              const paid = memberPaidInCycle(chama, m.id, chama.currentCycle);
+              return (
+                <option key={m.id} value={m.id}>
+                  {m.name} — {statusLabel(status)}
+                  {paid > 0 ? ` (${money(paid, chama.currency)})` : ''}
+                </option>
+              );
+            })}
+          </select>
+        )}
+      </Field>
+      <Field label={`Amount (${chama.currency})`}>
+        {(id) => <input id={id} inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} />}
+      </Field>
+      <Field label={`M-Pesa confirmation code ${mode === 'confirm' ? '(recommended)' : '(if they sent one)'}`}>
+        {(id) => (
+          <input
+            id={id}
+            value={mpesaCode}
+            onChange={(e) => setMpesaCode(e.target.value.toUpperCase())}
+            placeholder="e.g. QH12ABCDE3"
+            autoCapitalize="characters"
+          />
+        )}
+      </Field>
+      <Field label="Note (optional)">
+        {(id) => (
+          <input
+            id={id}
+            value={note}
+            onChange={(e) => setNote(e.target.value)}
+            placeholder={mode === 'claim' ? 'e.g. Sent screenshot on WhatsApp' : 'e.g. Cash at meeting'}
+          />
+        )}
+      </Field>
       <button type="button" className="btn btn-primary" onClick={saveContrib}>
         {mode === 'claim' ? 'Log claim' : 'Confirm & save'}
       </button>
@@ -1469,33 +1663,18 @@ function ContributeView({
   );
 }
 
-function PayoutView({
-  chama,
-  onUpdate,
-  onDone,
-}: {
-  chama: Chama;
-  onUpdate: (id: string, fn: (c: Chama) => Chama) => void;
-  onDone: () => void;
-}) {
+function PayoutView({ chama, apply, onDone }: { chama: Chama; apply: Apply; onDone: () => void }) {
   const suggested = nextPayoutMember(chama);
-  const [memberId, setMemberId] = useState(suggested?.id || chama.members[0]?.id || '');
-  const [amount, setAmount] = useState(potTotal(chama));
+  const ordered = membersInPayoutOrder(chama);
+  const [memberId, setMemberId] = useState(suggested?.id || ordered[0]?.id || '');
+  const [amount, setAmount] = useState(String(potTotal(chama)));
   const [note, setNote] = useState('Merry-go-round payout');
 
   const savePayout = () => {
     if (!memberId) return;
-    if (amount <= 0) return alert('Enter amount');
-    const p: Payout = {
-      id: uid('p'),
-      memberId,
-      amount,
-      date: today(),
-      cycle: chama.currentCycle,
-      note,
-    };
-    onUpdate(chama.id, (ch) => ({ ...ch, payouts: [p, ...ch.payouts] }));
-    onDone();
+    const name = chama.members.find((m) => m.id === memberId)?.name || 'member';
+    if (!confirm(`Pay out ${money(parseAmountInput(amount), chama.currency)} to ${name}? This is recorded permanently.`)) return;
+    if (apply((c, actor) => recordPayout(c, { memberId, amount: parseAmountInput(amount), note }, actor))) onDone();
   };
 
   return (
@@ -1510,174 +1689,73 @@ function PayoutView({
           Pot {money(potTotal(chama), chama.currency)}
         </div>
       </div>
-      <div className="field">
-        <label>Member</label>
-        <select value={memberId} onChange={(e) => setMemberId(e.target.value)}>
-          {membersInPayoutOrder(chama).map((m) => (
-            <option key={m.id} value={m.id}>
-              {m.name}
-              {suggested?.id === m.id ? ' ← next' : ''}
-              {hasReceivedThisRound(chama, m.id) ? ' (received this round)' : ''}
-            </option>
-          ))}
-        </select>
-      </div>
-      <div className="field">
-        <label>Amount</label>
-        <input type="number" value={amount} onChange={(e) => setAmount(parseAmountInput(e.target.value))} />
-      </div>
-      <div className="field">
-        <label>Note</label>
-        <input value={note} onChange={(e) => setNote(e.target.value)} />
-      </div>
+      <Field label="Member">
+        {(id) => (
+          <select id={id} value={memberId} onChange={(e) => setMemberId(e.target.value)}>
+            {ordered.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.name}
+                {suggested?.id === m.id ? ' ← next' : ''}
+                {hasReceivedThisRound(chama, m.id) ? ' (received this round)' : ''}
+              </option>
+            ))}
+          </select>
+        )}
+      </Field>
+      <Field label={`Amount (${chama.currency})`}>
+        {(id) => <input id={id} inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} />}
+      </Field>
+      <Field label="Note">{(id) => <input id={id} value={note} onChange={(e) => setNote(e.target.value)} />}</Field>
       <button type="button" className="btn btn-primary" onClick={savePayout}>
         Save payout
       </button>
 
       <div style={{ marginTop: '1.25rem' }}>
         <h3>Add fine</h3>
-        <FineForm chama={chama} onUpdate={onUpdate} />
+        <FineForm chama={chama} apply={apply} />
       </div>
     </div>
   );
 }
 
-function FineForm({
-  chama,
-  onUpdate,
-}: {
-  chama: Chama;
-  onUpdate: (id: string, fn: (c: Chama) => Chama) => void;
-}) {
-  const [memberId, setMemberId] = useState(chama.members[0]?.id || '');
-  const [amount, setAmount] = useState(200);
+function FineForm({ chama, apply }: { chama: Chama; apply: Apply }) {
+  const members = activeMembers(chama);
+  const [memberId, setMemberId] = useState(members[0]?.id || '');
+  const [amount, setAmount] = useState('200');
   const [reason, setReason] = useState('Late contribution');
 
   return (
     <div className="grid-2">
-      <div className="field">
-        <label>Member</label>
-        <select value={memberId} onChange={(e) => setMemberId(e.target.value)}>
-          {chama.members.map((m) => (
-            <option key={m.id} value={m.id}>
-              {m.name}
-            </option>
-          ))}
-        </select>
-      </div>
-      <div className="field">
-        <label>Amount</label>
-        <input type="number" value={amount} onChange={(e) => setAmount(parseAmountInput(e.target.value))} />
-      </div>
-      <div className="field" style={{ gridColumn: '1 / -1' }}>
-        <label>Reason</label>
-        <input value={reason} onChange={(e) => setReason(e.target.value)} />
+      <Field label="Member">
+        {(id) => (
+          <select id={id} value={memberId} onChange={(e) => setMemberId(e.target.value)}>
+            {members.map((m) => (
+              <option key={m.id} value={m.id}>
+                {m.name}
+              </option>
+            ))}
+          </select>
+        )}
+      </Field>
+      <Field label={`Amount (${chama.currency})`}>
+        {(id) => <input id={id} inputMode="decimal" value={amount} onChange={(e) => setAmount(e.target.value)} />}
+      </Field>
+      <div style={{ gridColumn: '1 / -1' }}>
+        <Field label="Reason">{(id) => <input id={id} value={reason} onChange={(e) => setReason(e.target.value)} />}</Field>
       </div>
       <button
         type="button"
         className="btn btn-secondary"
         onClick={() => {
           if (!memberId) return;
-          const f: Fine = {
-            id: uid('f'),
-            memberId,
-            amount,
-            date: today(),
-            reason,
-            paid: true,
-          };
-          onUpdate(chama.id, (c) => ({ ...c, fines: [f, ...c.fines] }));
-          alert('Fine recorded (counted as paid into pot).');
+          apply(
+            (c, actor) => recordFine(c, { memberId, amount: parseAmountInput(amount), reason }, actor),
+            'Fine recorded (counted as paid into the pot).',
+          );
         }}
       >
         Record fine
       </button>
-    </div>
-  );
-}
-
-function StatementView({ chama }: { chama: Chama }) {
-  const rows = useMemo(() => {
-    return chama.members.map((m) => {
-      const paid = fromCents(
-        sumAmounts(chama.contributions.filter((c) => c.memberId === m.id), (c) => c.amount),
-      );
-      const received = fromCents(
-        sumAmounts(chama.payouts.filter((p) => p.memberId === m.id), (p) => p.amount),
-      );
-      const fines = fromCents(sumAmounts(chama.fines.filter((f) => f.memberId === m.id), (f) => f.amount));
-      return { m, paid, received, fines };
-    });
-  }, [chama]);
-
-  const downloadPdf = () => {
-    const doc = new jsPDF();
-    doc.setFontSize(16);
-    doc.text(chama.name, 14, 18);
-    doc.setFontSize(10);
-    doc.text(`Statement · Cycle ${chama.currentCycle} · Pot ${money(potTotal(chama), chama.currency)}`, 14, 26);
-    autoTable(doc, {
-      startY: 32,
-      head: [['Member', 'Contributed', 'Payouts', 'Fines']],
-      body: rows.map((r) => [
-        r.m.name,
-        money(r.paid, chama.currency),
-        money(r.received, chama.currency),
-        money(r.fines, chama.currency),
-      ]),
-      headStyles: { fillColor: [180, 83, 9] },
-    });
-    doc.save(`${chama.name.replace(/\s+/g, '-')}-statement.pdf`);
-  };
-
-  const shareBoard = async () => {
-    const url = publicBoardUrl(buildPublicBoard(chama));
-    try {
-      await navigator.clipboard.writeText(url);
-      alert('Cycle board link copied.');
-    } catch {
-      prompt('Copy link:', url);
-    }
-  };
-
-  return (
-    <div className="card">
-      <div style={{ display: 'flex', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
-        <div>
-          <h2>Group statement</h2>
-          <p className="muted">Share at the next meeting. PDF + public board link.</p>
-        </div>
-        <div className="toolbar" style={{ marginBottom: 0 }}>
-          <button type="button" className="btn btn-secondary" onClick={shareBoard}>
-            <Copy size={16} /> Copy board link
-          </button>
-          <button type="button" className="btn btn-primary" onClick={downloadPdf}>
-            Download PDF
-          </button>
-        </div>
-      </div>
-      <div className="table-wrap" style={{ marginTop: '0.75rem' }}>
-        <table>
-          <thead>
-            <tr>
-              <th>Member</th>
-              <th>Contributed</th>
-              <th>Payouts received</th>
-              <th>Fines</th>
-            </tr>
-          </thead>
-          <tbody>
-            {rows.map((r) => (
-              <tr key={r.m.id}>
-                <td>{r.m.name}</td>
-                <td>{money(r.paid, chama.currency)}</td>
-                <td>{money(r.received, chama.currency)}</td>
-                <td>{money(r.fines, chama.currency)}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
     </div>
   );
 }

@@ -14,7 +14,10 @@ WhatsApp-native group trust software for informal African savings groups (chamas
 - **Table banking loans** — issue, guarantors, repayments, pot math
 - **M-Pesa STK / partners** — Till/Paybill labels + Daraja STK API (demo without secrets)
 - Treasurer landing, Free/Pro pricing, EN + Swahili CTA
-- PDF group statement
+- **Trust ledger:** every change goes into an append-only, hash-chained history (who, what, when). Money entries are never edited or deleted; mistakes are fixed with reversing entries that stay visible
+- **Statements:** group statement plus per-member statements (screen, PDF, CSV, WhatsApp text) in English or Kiswahili
+- **Exports and backup:** full ledger / history / summary CSV; JSON backup and restore (checksummed, restores as a separate copy)
+- **Offline:** installable PWA; the app opens with no network and the ledger stays on the phone
 
 ## Run
 

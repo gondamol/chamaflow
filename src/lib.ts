@@ -10,6 +10,7 @@ import type {
   PublicBoardSnapshot,
 } from './types';
 import { type Cents, formatCents, fromCents, sumAmounts, toCents } from './money';
+import { appendAudit, genesisInput } from './audit';
 
 const KEY = 'chamaflow_v1';
 
@@ -57,7 +58,7 @@ export function save(state: AppState) {
 export function migrateState(state: AppState): AppState {
   return {
     ...state,
-    chamas: (state.chamas || []).map((c) => normalizeChama(c)),
+    chamas: (state.chamas || []).map((c) => ensureAuditGenesis(normalizeChama(c))),
   };
 }
 
@@ -85,7 +86,21 @@ function normalizeChama(c: Chama): Chama {
     cloudSyncedAt: c.cloudSyncedAt ?? null,
     cloudRev: c.cloudRev || 0,
     contributions: (c.contributions || []).map((contrib) => normalizeContribution(contrib)),
+    payouts: c.payouts || [],
+    fines: c.fines || [],
+    members: c.members || [],
+    payoutOrder: c.payoutOrder || [],
+    auditLog: Array.isArray(c.auditLog) ? c.auditLog : [],
   };
+}
+
+/**
+ * Groups saved before the audit trail existed get one genesis entry recording
+ * the state at that moment. Runs once per group (only when the log is empty).
+ */
+export function ensureAuditGenesis(c: Chama): Chama {
+  if (c.auditLog && c.auditLog.length > 0) return c;
+  return appendAudit({ ...c, auditLog: [] }, genesisInput(c, potTotalCents(c)));
 }
 
 function normalizeFrequency(f: unknown): CycleFrequency {
@@ -106,6 +121,7 @@ function normalizeContribution(c: Partial<Contribution> & Pick<Contribution, 'id
     mpesaCode: c.mpesaCode || '',
     resolvedAt: c.resolvedAt,
     resolveNote: c.resolveNote,
+    ...(c.reversalOf ? { reversalOf: c.reversalOf } : {}),
   };
 }
 
@@ -175,8 +191,9 @@ function seed(): AppState {
     cloudShareCode: null,
     cloudSyncedAt: null,
     cloudRev: 0,
+    auditLog: [],
   };
-  return { chamas: [chama], activeChamaId: chama.id };
+  return { chamas: [ensureAuditGenesis(chama)], activeChamaId: chama.id };
 }
 
 // ─── Merry-go-round calendar ───
@@ -355,7 +372,7 @@ export function confirmContribution(
   return {
     ...chama,
     contributions: chama.contributions.map((c) => {
-      if (c.id !== contributionId) return c;
+      if (c.id !== contributionId || c.status !== 'claimed') return c;
       return {
         ...c,
         status: 'confirmed' as const,
@@ -376,7 +393,7 @@ export function rejectClaim(
   return {
     ...chama,
     contributions: chama.contributions.map((c) => {
-      if (c.id !== contributionId) return c;
+      if (c.id !== contributionId || c.status !== 'claimed') return c;
       return {
         ...c,
         status: 'rejected' as const,
@@ -407,13 +424,17 @@ export function makeContribution(input: {
   };
 }
 
-/** Payout order as member list (falls back to join order). */
+/** Members who have not left the group. */
+export function activeMembers(chama: Chama): Member[] {
+  return chama.members.filter((m) => !m.leftAt);
+}
+
+/** Payout order as member list (falls back to join order). Excludes members who left. */
 export function membersInPayoutOrder(chama: Chama): Member[] {
-  const order = chama.payoutOrder.length
-    ? chama.payoutOrder
-    : chama.members.map((m) => m.id);
+  const active = activeMembers(chama);
+  const order = chama.payoutOrder.length ? chama.payoutOrder : active.map((m) => m.id);
   return order
-    .map((id) => chama.members.find((m) => m.id === id))
+    .map((id) => active.find((m) => m.id === id))
     .filter((m): m is Member => Boolean(m));
 }
 
@@ -477,7 +498,7 @@ export function swapPayoutOrder(chama: Chama, aId: string, bId: string): Chama {
 
 /** Not fully confirmed for this cycle (claims still count as unpaid for pot). */
 export function unpaidMembers(chama: Chama): Member[] {
-  return chama.members.filter(
+  return activeMembers(chama).filter(
     (m) => toCents(memberPaidInCycle(chama, m.id, chama.currentCycle)) < toCents(chama.contributionAmount),
   );
 }
@@ -548,7 +569,7 @@ export function buildPublicBoard(chama: Chama): PublicBoardSnapshot {
   const next = nextPayoutMember(chama);
   const ordered = membersInPayoutOrder(chama);
   const orderIds = ordered.map((m) => m.id);
-  const rest = chama.members.filter((m) => !orderIds.includes(m.id));
+  const rest = activeMembers(chama).filter((m) => !orderIds.includes(m.id));
   const all = [...ordered, ...rest];
   const cal = buildPayoutCalendar(chama, 4);
 
@@ -646,5 +667,6 @@ export function emptyChamaDefaults(name: string): Omit<Chama, 'id' | 'createdAt'
     cloudShareCode: null,
     cloudSyncedAt: null,
     cloudRev: 0,
+    auditLog: [],
   };
 }
