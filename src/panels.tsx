@@ -19,14 +19,22 @@ import {
   today,
   whatsappUrl,
 } from './lib';
+import type { Session } from '@supabase/supabase-js';
 import {
+  accessToken,
+  cloudMeta,
   cloudStatusLabel,
+  getStkStatus,
   isCloudConfigured,
   liveBoardUrl,
   pullChamaFromCloud,
   pushChamaToCloud,
+  roleAfterFirstPush,
+  safeBoardUrl,
   subscribeCloudChama,
+  type StkStatus,
 } from './cloud';
+import { AccountPanel } from './AccountPanel';
 import {
   activeLoans,
   calcTotalDue,
@@ -36,10 +44,11 @@ import {
   memberName,
   otherMembers,
 } from './loans';
-import { defaultLoan, issueLoan, repayLoan, updateSettings } from './ledger';
+import { defaultLoan, issueLoan, recordContribution, repayLoan, updateSettings } from './ledger';
 import type { Apply } from './LedgerViews';
 import { Field } from './LedgerViews';
 import { activeMembers } from './lib';
+import { canHandleMoney } from './roles';
 import { partnerLabel, paymentInstruction, requestStkPush, toMsisdn } from './mpesa';
 import { parseAmountInput } from './money';
 import { hasUnpushedChanges, shouldAutoApplyRemote } from './syncOutbox';
@@ -50,11 +59,13 @@ type Updater = (id: string, fn: (c: Chama) => Chama) => void;
 
 export function CloudSyncPanel({
   chama,
+  session,
   onUpdate,
   onImportChama,
   setFlash,
 }: {
   chama: Chama;
+  session: Session | null;
   onUpdate: Updater;
   onImportChama: (c: Chama) => void;
   setFlash: (s: string) => void;
@@ -80,11 +91,15 @@ export function CloudSyncPanel({
         );
         return;
       }
-      onUpdate(chama.id, (c) => (shouldAutoApplyRemote(c, rev) ? { ...remote, id: chama.id } : c));
+      onUpdate(chama.id, (c) =>
+        shouldAutoApplyRemote(c, rev)
+          ? { ...remote, id: chama.id, cloudRole: c.cloudRole, cloudMemberRef: c.cloudMemberRef, cloudBoardToken: c.cloudBoardToken }
+          : c,
+      );
       setFlash('Cloud update received from another device.');
-    }, chama.cloudRev || undefined);
+    }, chama.cloudRev || undefined, Boolean(chama.cloudRole));
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [chama.cloudShareCode, chama.cloudRev, configured]);
+  }, [chama.cloudShareCode, chama.cloudRev, chama.cloudRole, configured]);
 
   const push = async () => {
     setBusy(true);
@@ -96,13 +111,22 @@ export function CloudSyncPanel({
     }
     // Mark synced only now, after the server acknowledged. Record the fingerprint
     // of the snapshot that was pushed: edits made meanwhile stay unpushed.
+    const role = roleAfterFirstPush(chama, Boolean(session));
     onUpdate(chama.id, (c) => ({
       ...c,
       cloudShareCode: res.shareCode,
       cloudRev: res.rev,
       cloudSyncedAt: new Date().toISOString(),
       cloudSyncedFingerprint: res.syncedFingerprint,
+      cloudRole: role,
     }));
+    if (role && !chama.cloudBoardToken) {
+      const meta = await cloudMeta(res.shareCode);
+      if (meta.ok && meta.data) {
+        const m = meta.data;
+        onUpdate(chama.id, (c) => ({ ...c, cloudRole: m.role, cloudMemberRef: m.member_ref, cloudBoardToken: m.board_token }));
+      }
+    }
     setFlash(
       res.replayed
         ? `Synced (recovered an earlier push whose reply was lost). Share code: ${res.shareCode}`
@@ -126,7 +150,13 @@ export function CloudSyncPanel({
       setFlash(res.error);
       return;
     }
-    onUpdate(chama.id, () => ({ ...res.chama, id: chama.id }));
+    onUpdate(chama.id, (c) => ({
+      ...res.chama,
+      id: chama.id,
+      cloudRole: res.chama.cloudRole ?? c.cloudRole,
+      cloudMemberRef: res.chama.cloudMemberRef ?? c.cloudMemberRef,
+      cloudBoardToken: res.chama.cloudBoardToken ?? c.cloudBoardToken,
+    }));
     setFlash(`Pulled latest (rev ${res.rev}).`);
   };
 
@@ -156,7 +186,15 @@ export function CloudSyncPanel({
 
   const copyLive = async () => {
     if (!chama.cloudShareCode) return;
-    const url = liveBoardUrl(chama.cloudShareCode);
+    if (
+      !chama.cloudBoardToken &&
+      !confirm(
+        'This group is not protected, so the live board link contains the share code: anyone who gets it can also open and change the whole group.\n\nProtect the group (sign in below) for a safe link. Copy the unsafe link anyway?',
+      )
+    ) {
+      return;
+    }
+    const url = chama.cloudBoardToken ? safeBoardUrl(chama.cloudBoardToken) : liveBoardUrl(chama.cloudShareCode);
     try {
       await navigator.clipboard.writeText(url);
       setFlash('Live board link copied — updates when you push.');
@@ -217,6 +255,8 @@ export function CloudSyncPanel({
         ) : null}
       </div>
 
+      <AccountPanel chama={chama} session={session} onUpdate={onUpdate} setFlash={setFlash} />
+
       {chama.cloudSyncedAt ? (
         <p className="muted" style={{ fontSize: '0.8rem', margin: '0.5rem 0 0' }}>
           Last sync {new Date(chama.cloudSyncedAt).toLocaleString('en-KE')} · rev {chama.cloudRev || 0}
@@ -225,8 +265,9 @@ export function CloudSyncPanel({
 
       <div className="join-row">
         <div className="field" style={{ marginBottom: 0, flex: 1 }}>
-          <label>Join group on this device (secretary)</label>
+          <label htmlFor="join-code">Open an unprotected group on this device (share code)</label>
           <input
+            id="join-code"
             value={joinCode}
             onChange={(e) => setJoinCode(e.target.value.toUpperCase())}
             placeholder="Share code e.g. AB3K7M2P"
@@ -253,6 +294,7 @@ export function LoansView({ chama, apply }: { chama: Chama; apply: Apply }) {
   const summary = loanSummary(chama);
   const pot = potTotal(chama);
   const members = activeMembers(chama);
+  const canMoney = canHandleMoney(chama.cloudRole);
   const [memberId, setMemberId] = useState(members[0]?.id || '');
   const [principal, setPrincipal] = useState(1000);
   const [rate, setRate] = useState(10);
@@ -317,6 +359,7 @@ export function LoansView({ chama, apply }: { chama: Chama; apply: Apply }) {
         </div>
       </div>
 
+      {canMoney ? (
       <div className="card">
         <h3>Issue loan</h3>
         <div className="grid-2">
@@ -366,6 +409,9 @@ export function LoansView({ chama, apply }: { chama: Chama; apply: Apply }) {
         </button>
       </div>
 
+      ) : null}
+
+      {canMoney ? (
       <div className="card">
         <h3>Record repayment</h3>
         {activeLoans(chama).length === 0 ? (
@@ -409,6 +455,8 @@ export function LoansView({ chama, apply }: { chama: Chama; apply: Apply }) {
           </>
         )}
       </div>
+
+      ) : null}
 
       <div className="card">
         <h3>Loan book</h3>
@@ -460,7 +508,7 @@ export function LoansView({ chama, apply }: { chama: Chama; apply: Apply }) {
                       </span>
                     </td>
                     <td>
-                      {l.status === 'active' ? (
+                      {l.status === 'active' && canMoney ? (
                         <button
                           type="button"
                           className="btn btn-danger btn-sm"
@@ -509,9 +557,13 @@ export function PartnersView({
     apply((c, actor) => updateSettings(c, { paymentPartner: p }, actor));
   };
 
+  const [pending, setPending] = useState<{ id: string; memberId: string; amount: number } | null>(null);
+  const [status, setStatus] = useState<StkStatus | null>(null);
+
   const sendStk = async () => {
     setBusy(true);
     setStkMsg('');
+    setStatus(null);
     const res = await requestStkPush({
       phone,
       amount,
@@ -519,12 +571,14 @@ export function PartnersView({
       description: 'Chama contribution',
       tillOrShortcode: chama.mpesaPaybill || chama.mpesaTill,
       shareCode: chama.cloudShareCode,
+      authToken: await accessToken(),
     });
     setBusy(false);
     if (!res.ok) {
       setStkMsg(res.error || 'STK failed');
       return;
     }
+    setPending(!res.demo && res.checkoutRequestId ? { id: res.checkoutRequestId, memberId, amount } : null);
     setStkMsg(res.customerMessage || 'STK sent');
     setFlash(
       res.demo
@@ -651,6 +705,66 @@ export function PartnersView({
           ) : null}
         </div>
         {stkMsg ? <p className="confirm-hint" style={{ marginTop: '0.75rem' }}>{stkMsg}</p> : null}
+        {pending && chama.cloudShareCode ? (
+          <div className="settings-box" style={{ marginTop: '0.5rem' }} aria-live="polite">
+            <div className="toolbar" style={{ marginBottom: '0.4rem' }}>
+              <button
+                type="button"
+                className="btn btn-secondary btn-sm"
+                onClick={async () => {
+                  const r = await getStkStatus(chama.cloudShareCode!, pending.id);
+                  if (!r.ok) return setFlash(r.error);
+                  setStatus(r.data);
+                  if (!r.data) setFlash('No result from M-Pesa yet. The member may still be entering their PIN; check again in a moment.');
+                }}
+              >
+                <RefreshCw size={14} /> Check payment result
+              </button>
+            </div>
+            {status ? (
+              status.status === 'success' ? (
+                <>
+                  <p style={{ margin: 0 }}>
+                    M-Pesa confirmed <strong>{money(status.paid_amount ?? status.amount, chama.currency)}</strong>, receipt{' '}
+                    <code className="mpesa-code">{status.mpesa_receipt}</code>.
+                  </p>
+                  <button
+                    type="button"
+                    className="btn btn-primary btn-sm"
+                    style={{ marginTop: '0.4rem' }}
+                    onClick={() => {
+                      const ok = apply(
+                        (c, actor) =>
+                          recordContribution(
+                            c,
+                            {
+                              memberId: status.member_ref || pending.memberId,
+                              amount: Number(status.paid_amount ?? status.amount),
+                              status: 'confirmed',
+                              mpesaCode: status.mpesa_receipt || '',
+                              note: 'M-Pesa STK (receipt from Safaricom callback)',
+                            },
+                            actor,
+                          ),
+                        'Contribution confirmed from the M-Pesa receipt.',
+                      );
+                      if (ok) {
+                        setPending(null);
+                        setStatus(null);
+                      }
+                    }}
+                  >
+                    Record as confirmed contribution
+                  </button>
+                </>
+              ) : (
+                <p style={{ margin: 0 }}>
+                  {status.status === 'failed' ? 'Not paid' : 'Waiting for the member'}: {status.result_desc || 'no details'}
+                </p>
+              )
+            ) : null}
+          </div>
+        ) : null}
       </div>
 
       <div className="card">

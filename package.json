@@ -10,7 +10,8 @@
     "preview": "vite preview",
     "test": "vitest run",
     "typecheck": "tsc -b",
-    "test:db": "./scripts/test-db.sh"
+    "test:db": "./scripts/test-db.sh",
+    "test:integration": "./scripts/test-integration.sh"
   },
   "dependencies": {
     "@supabase/supabase-js": "^2.110.2",

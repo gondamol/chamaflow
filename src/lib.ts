@@ -587,7 +587,8 @@ export function buildPublicBoard(chama: Chama): PublicBoardSnapshot {
       date: s.expectedDate,
       isNext: s.status === 'next',
     })),
-    liveCode: chama.cloudShareCode || null,
+    // Never put the share code in a public link: for unprotected groups it is the write credential.
+    liveCode: null,
     members: all.map((m) => {
       const paid = memberPaidInCycle(chama, m.id, chama.currentCycle);
       const status = memberCycleStatus(chama, m.id);
@@ -631,8 +632,14 @@ export function publicBoardUrl(snapshot: PublicBoardSnapshot, origin = window.lo
 export function parseHashRoute():
   | { type: 'app' }
   | { type: 'board'; token: string }
-  | { type: 'live'; code: string } {
+  | { type: 'live'; code: string }
+  | { type: 'safeBoard'; token: string }
+  | { type: 'join'; token: string } {
   const h = window.location.hash.replace(/^#/, '');
+  const safe = h.match(/^\/?b\/([0-9a-f]{32})$/);
+  if (safe?.[1]) return { type: 'safeBoard', token: safe[1] };
+  const join = h.match(/^\/?join\/([0-9a-f]{64})$/);
+  if (join?.[1]) return { type: 'join', token: join[1] };
   const live = h.match(/^\/?live\/([A-Za-z0-9]+)$/);
   if (live?.[1]) return { type: 'live', code: live[1].toUpperCase() };
   const m = h.match(/^\/?board\/(.+)$/);

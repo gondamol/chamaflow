@@ -30,6 +30,7 @@ import {
   Pencil,
 } from 'lucide-react';
 import type { Chama, CycleFrequency, PublicBoardSnapshot } from './types';
+import type { Session } from '@supabase/supabase-js';
 import {
   load,
   save,
@@ -62,7 +63,11 @@ import {
   treasurerCtaUrl,
   emptyChamaDefaults,
 } from './lib';
-import { pullChamaFromCloud } from './cloud';
+import { accessToken, getPublicBoard, pullChamaFromCloud } from './cloud';
+import { InviteBanner, MyCloudGroups, ServerHistory } from './AccountPanel';
+import { PENDING_INVITE_KEY, useSession } from './session';
+import { canRecord, explainRefusal, isReadOnly, ROLE_LABEL, SECRETARY_LOCKED_SETTINGS } from './roles';
+import { requestStkPush } from './mpesa';
 import { loanSummary } from './loans';
 import { CloudSyncPanel, LoansView, PartnersView } from './panels';
 import { parseAmountInput } from './money';
@@ -110,7 +115,53 @@ export default function App() {
   if (route.type === 'live') {
     return <LiveBoardPage code={route.code} />;
   }
+  if (route.type === 'safeBoard') {
+    return <SafeBoardPage token={route.token} />;
+  }
+  if (route.type === 'join') {
+    // Keep the invite through the sign-in round trip, then continue in the app.
+    try {
+      sessionStorage.setItem(PENDING_INVITE_KEY, route.token);
+    } catch {
+      /* */
+    }
+    window.location.replace(`${window.location.pathname}#/`);
+    return null;
+  }
   return <TreasurerApp />;
+}
+
+function SafeBoardPage({ token }: { token: string }) {
+  const [board, setBoard] = useState<PublicBoardSnapshot | null>(null);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    let cancelled = false;
+    void getPublicBoard(token).then((r) => {
+      if (cancelled) return;
+      if (r.ok) setBoard(r.board);
+      else setError(r.error);
+    });
+    return () => {
+      cancelled = true;
+    };
+  }, [token]);
+  if (!board) {
+    return (
+      <div className="shell board-shell">
+        <div className="card empty" role="status">
+          {error ? (
+            <>
+              <h2>Board unavailable</h2>
+              <p className="muted">{error}</p>
+            </>
+          ) : (
+            'Loading board…'
+          )}
+        </div>
+      </div>
+    );
+  }
+  return <PublicBoardView board={board} live />;
 }
 
 function LiveBoardPage({ code }: { code: string }) {
@@ -369,7 +420,26 @@ function TreasurerApp() {
   }, []);
 
   const chama = state.chamas.find((c) => c.id === state.activeChamaId) || state.chamas[0];
-  const actor = state.actorName?.trim() || DEFAULT_ACTOR;
+  const session = useSession();
+  const role = chama?.cloudRole;
+  const readOnly = isReadOnly(role);
+  // Signed-in identity is recorded server-side; locally prefer the account name.
+  const actor = state.actorName?.trim() || session?.user?.email || DEFAULT_ACTOR;
+  const [pendingInvite, setPendingInvite] = useState<string | null>(() => {
+    try {
+      return sessionStorage.getItem(PENDING_INVITE_KEY);
+    } catch {
+      return null;
+    }
+  });
+  const clearInvite = () => {
+    try {
+      sessionStorage.removeItem(PENDING_INVITE_KEY);
+    } catch {
+      /* */
+    }
+    setPendingInvite(null);
+  };
 
   const openChama = (id: string) => {
     setState((s) => ({ ...s, activeChamaId: id }));
@@ -390,6 +460,17 @@ function TreasurerApp() {
   const apply: Apply = (fn, okMessage) => {
     if (!chama) return false;
     const res: LedgerResult = fn(chama, actor);
+    if (!res.error && role) {
+      // Mirror of the database role rules (the database enforces them again on push).
+      for (const e of res.chama.auditLog.slice(chama.auditLog.length)) {
+        const lockedSetting =
+          role === 'secretary' && e.action === 'settings.update' && Object.keys(e.data || {}).some((k) => SECRETARY_LOCKED_SETTINGS.includes(k));
+        if (!canRecord(role, e.action) || lockedSetting) {
+          res.error = lockedSetting ? 'Only the treasurer or chair can change the contribution amount or payment details.' : explainRefusal(role, e.action);
+          break;
+        }
+      }
+    }
     if (res.error) {
       setFlashRaw('');
       setError(res.error);
@@ -421,7 +502,8 @@ function TreasurerApp() {
   };
 
   const importCloudChama = (pulled: Chama) => {
-    const remote = migrateState({ chamas: [pulled], activeChamaId: null }).chamas[0]!;
+    const meta = { cloudRole: pulled.cloudRole, cloudMemberRef: pulled.cloudMemberRef, cloudBoardToken: pulled.cloudBoardToken };
+    const remote = { ...migrateState({ chamas: [pulled], activeChamaId: null }).chamas[0]!, ...meta };
     const c: Chama = { ...remote, id: remote.id || uid('ch') };
     setState((s) => {
       const exists = s.chamas.find(
@@ -458,12 +540,16 @@ function TreasurerApp() {
               <button type="button" className="btn btn-secondary btn-sm" onClick={() => setView('members')}>
                 <Users size={14} /> Members
               </button>
-              <button type="button" className="btn btn-secondary btn-sm" onClick={() => setView('contribute')}>
-                <ArrowDownCircle size={14} /> Contribute
-              </button>
-              <button type="button" className="btn btn-secondary btn-sm" onClick={() => setView('payout')}>
-                <ArrowUpCircle size={14} /> Payout
-              </button>
+              {!readOnly ? (
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => setView('contribute')}>
+                  <ArrowDownCircle size={14} /> Contribute
+                </button>
+              ) : null}
+              {!readOnly && role !== 'secretary' ? (
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => setView('payout')}>
+                  <ArrowUpCircle size={14} /> Payout
+                </button>
+              ) : null}
               <button type="button" className="btn btn-secondary btn-sm" onClick={() => setView('statement')}>
                 <FileText size={14} /> Statements
               </button>
@@ -476,9 +562,11 @@ function TreasurerApp() {
               <button type="button" className="btn btn-secondary btn-sm" onClick={() => setView('loans')}>
                 <HandCoins size={14} /> Loans
               </button>
-              <button type="button" className="btn btn-secondary btn-sm" onClick={() => setView('partners')}>
-                <Landmark size={14} /> Pay
-              </button>
+              {!readOnly ? (
+                <button type="button" className="btn btn-secondary btn-sm" onClick={() => setView('partners')}>
+                  <Landmark size={14} /> Pay
+                </button>
+              ) : null}
             </>
           )}
           <button type="button" className="btn btn-primary btn-sm" onClick={createChama}>
@@ -487,6 +575,15 @@ function TreasurerApp() {
         </nav>
       </header>
 
+      {pendingInvite ? (
+        <InviteBanner token={pendingInvite} session={session} onImport={importCloudChama} onDone={clearInvite} setFlash={setFlash} />
+      ) : null}
+      {view !== 'home' && chama && role ? (
+        <p className="muted" style={{ margin: '0 0 0.5rem' }}>
+          {chama.name}: you are <strong>{ROLE_LABEL[role]}</strong>
+          {readOnly ? '. You can see the ledger, history and your statement, but not change them.' : '.'}
+        </p>
+      ) : null}
       <div aria-live="polite" role="status">
         {flash && (
           <div className="card flash-ok">
@@ -518,6 +615,14 @@ function TreasurerApp() {
         />
       )}
       {view === 'home' && (
+        <MyCloudGroups
+          session={session}
+          localCodes={new Set(state.chamas.map((c) => c.cloudShareCode || '').filter(Boolean))}
+          onImport={importCloudChama}
+          setFlash={setFlash}
+        />
+      )}
+      {view === 'home' && (
         <BackupCard
           state={state}
           onRestore={restoreChamas}
@@ -531,6 +636,7 @@ function TreasurerApp() {
           {view === 'chama' && (
             <ChamaDash
               chama={chama}
+              session={session}
               onUpdate={updateChama}
               apply={apply}
               setFlash={setFlash}
@@ -562,9 +668,14 @@ function TreasurerApp() {
               }}
             />
           )}
-          {view === 'statement' && <StatementsView chama={chama} />}
-          {view === 'ledger' && <JournalView chama={chama} apply={apply} canEdit />}
-          {view === 'history' && <HistoryView chama={chama} />}
+          {view === 'statement' && <StatementsView chama={chama} initialMemberId={chama.cloudMemberRef || undefined} />}
+          {view === 'ledger' && <JournalView chama={chama} apply={apply} canEdit={!role || role === 'chair' || role === 'treasurer'} />}
+          {view === 'history' && (
+            <>
+              <HistoryView chama={chama} />
+              <ServerHistory chama={chama} setFlash={setFlash} />
+            </>
+          )}
           {view === 'loans' && <LoansView chama={chama} apply={apply} />}
           {view === 'partners' && <PartnersView chama={chama} apply={apply} setFlash={setFlash} />}
         </>
@@ -805,12 +916,14 @@ function HomeView({
 
 function ChamaDash({
   chama,
+  session,
   onUpdate,
   apply,
   setFlash,
   onImportChama,
 }: {
   chama: Chama;
+  session: Session | null;
   onUpdate: (id: string, fn: (c: Chama) => Chama) => void;
   apply: Apply;
   setFlash: (s: string) => void;
@@ -923,8 +1036,11 @@ function ChamaDash({
         <GroupSettings chama={chama} apply={apply} />
       </div>
 
+      <MyPaymentCard chama={chama} setFlash={setFlash} />
+
       <CloudSyncPanel
         chama={chama}
+        session={session}
         onUpdate={onUpdate}
         onImportChama={onImportChama}
         setFlash={setFlash}
@@ -1332,6 +1448,46 @@ function MerryGoRoundCard({ chama, apply }: { chama: Chama; apply: Apply }) {
           ))}
         </ul>
       </div>
+    </div>
+  );
+}
+
+/** Member's own "pay my contribution" STK prompt (protected groups, linked member, STK enabled). */
+function MyPaymentCard({ chama, setFlash }: { chama: Chama; setFlash: (s: string) => void }) {
+  const [busy, setBusy] = useState(false);
+  const me = chama.members.find((m) => m.id === chama.cloudMemberRef);
+  if (chama.cloudRole !== 'member' || !me || chama.paymentPartner !== 'mpesa_stk') return null;
+  const status = memberCycleStatus(chama, me.id);
+  return (
+    <div className="card">
+      <h3 style={{ marginTop: 0 }}>My contribution, cycle {chama.currentCycle}</h3>
+      <p className="muted">
+        {statusLabel(status)} · {money(memberPaidInCycle(chama, me.id, chama.currentCycle), chama.currency)} of{' '}
+        {money(chama.contributionAmount, chama.currency)}
+      </p>
+      {status !== 'paid' ? (
+        <button
+          type="button"
+          className="btn btn-primary"
+          disabled={busy || !me.phone}
+          onClick={async () => {
+            if (!confirm(`Send an M-Pesa prompt for ${money(chama.contributionAmount, chama.currency)} to ${me.phone}?`)) return;
+            setBusy(true);
+            const r = await requestStkPush({
+              phone: me.phone,
+              amount: chama.contributionAmount,
+              accountRef: chama.mpesaAccountRef || chama.name.slice(0, 12),
+              description: 'Chama contribution',
+              shareCode: chama.cloudShareCode,
+              authToken: await accessToken(),
+            });
+            setBusy(false);
+            setFlash(r.ok ? `${r.customerMessage || 'Check your phone.'} The treasurer confirms it once M-Pesa reports the payment.` : r.error || 'Could not send the prompt');
+          }}
+        >
+          Pay with M-Pesa
+        </button>
+      ) : null}
     </div>
   );
 }

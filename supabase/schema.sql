@@ -5,9 +5,11 @@
 -- only call the SECURITY DEFINER RPCs below, each of which requires the exact
 -- 8-char share code. Existing projects: apply
 -- migrations/20261218000000_lock_cloud_chamas.sql instead (same statements).
--- Then (fresh installs too) apply migrations/20261219000000_idempotent_chama_push.sql
--- for retry-safe pushes (create_chama_v2 / put_chama_v2). Clients fall back to the
--- v1 functions below until it is applied.
+-- Then (fresh installs too) apply, in order:
+--   migrations/20261219000000_idempotent_chama_push.sql  (retry-safe pushes, v2)
+--   migrations/20261220000000_accounts_roles_audit.sql   (sign-in, roles, server
+--     audit trail, safe board links, STK records; protected groups refuse v1/v2)
+-- Clients fall back to older functions until each is applied. See DEPLOY.md.
 
 create table if not exists public.cloud_chamas (
   share_code text primary key,

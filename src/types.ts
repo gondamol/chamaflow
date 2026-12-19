@@ -126,12 +126,20 @@ export interface Chama {
   cloudRev: number;
   /** Fingerprint of the ledger content last acknowledged by / pulled from the cloud */
   cloudSyncedFingerprint?: string;
+  /** This device's signed-in role in a protected cloud group (absent = unprotected / local) */
+  cloudRole?: Role;
+  /** Member record linked to the signed-in account (for "my statement", own-phone STK) */
+  cloudMemberRef?: string | null;
+  /** Random token for the public board link of a protected group (not a credential) */
+  cloudBoardToken?: string | null;
   /**
    * Append-only, hash-chained history of every change (see audit.ts). Entries are
    * never edited or removed; mistakes are fixed with reversing entries.
    */
   auditLog: AuditEntry[];
 }
+
+export type Role = 'chair' | 'treasurer' | 'secretary' | 'member';
 
 export type AuditAction =
   | 'ledger.genesis'
