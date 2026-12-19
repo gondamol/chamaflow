@@ -3,6 +3,8 @@ export interface Member {
   name: string;
   phone: string;
   joinedAt: string;
+  /** Set when the member left the group. Members are never deleted (history stays readable). */
+  leftAt?: string;
 }
 
 /** confirmed = treasurer verified (counts in pot). claimed = "Nililipa!" awaiting check. */
@@ -22,6 +24,8 @@ export interface Contribution {
   /** When a claim was confirmed or rejected */
   resolvedAt?: string;
   resolveNote?: string;
+  /** Set on a correcting entry: id of the entry it reverses (amount is the negation). */
+  reversalOf?: string;
 }
 
 export interface Payout {
@@ -31,6 +35,7 @@ export interface Payout {
   date: string;
   cycle: number;
   note: string;
+  reversalOf?: string;
 }
 
 export interface Fine {
@@ -40,6 +45,7 @@ export interface Fine {
   date: string;
   reason: string;
   paid: boolean;
+  reversalOf?: string;
 }
 
 /** How often the group meets / advances the merry-go-round. */
@@ -48,7 +54,8 @@ export type CycleFrequency = 'weekly' | 'biweekly' | 'monthly';
 /** Group operating mode — hybrid is most Kenyan chamas. */
 export type ChamaMode = 'mgr' | 'table' | 'hybrid' | 'welfare';
 
-export type LoanStatus = 'active' | 'repaid' | 'defaulted';
+/** reversed = disbursement cancelled by a reversing entry (see Loan.reversalOf). */
+export type LoanStatus = 'active' | 'repaid' | 'defaulted' | 'reversed';
 
 export interface Loan {
   id: string;
@@ -65,6 +72,7 @@ export interface Loan {
   note: string;
   status: LoanStatus;
   cycle: number;
+  reversalOf?: string;
 }
 
 export interface LoanRepayment {
@@ -75,6 +83,7 @@ export interface LoanRepayment {
   date: string;
   mpesaCode: string;
   note: string;
+  reversalOf?: string;
 }
 
 /** Payment rail preference — bank-agnostic progressive formalisation. */
@@ -117,6 +126,59 @@ export interface Chama {
   cloudRev: number;
   /** Fingerprint of the ledger content last acknowledged by / pulled from the cloud */
   cloudSyncedFingerprint?: string;
+  /**
+   * Append-only, hash-chained history of every change (see audit.ts). Entries are
+   * never edited or removed; mistakes are fixed with reversing entries.
+   */
+  auditLog: AuditEntry[];
+}
+
+export type AuditAction =
+  | 'ledger.genesis'
+  | 'chama.create'
+  | 'settings.update'
+  | 'member.add'
+  | 'member.update'
+  | 'member.leave'
+  | 'contribution.record'
+  | 'contribution.claim'
+  | 'contribution.confirm'
+  | 'contribution.reject'
+  | 'contribution.reverse'
+  | 'payout.record'
+  | 'payout.reverse'
+  | 'fine.record'
+  | 'fine.reverse'
+  | 'loan.issue'
+  | 'loan.repay'
+  | 'loan.default'
+  | 'loan.reverse'
+  | 'repayment.reverse'
+  | 'cycle.advance'
+  | 'order.change'
+  | 'backup.restore';
+
+export interface AuditEntry {
+  id: string;
+  /** 1-based position in the chain */
+  seq: number;
+  /** ISO time on the recording device */
+  at: string;
+  /** Who made the change (device user label; server adds the signed-in identity) */
+  actor: string;
+  action: AuditAction;
+  /** id of the record changed, when there is one */
+  target?: string;
+  /** Human-readable one-liner, e.g. "Confirmed KES 2,000.00 from Amina (QH12ABC)" */
+  summary: string;
+  /** Signed amount in integer cents moved into (+) or out of (-) the pot, when relevant */
+  potDeltaCents?: number;
+  /** Before/after values for settings and member edits */
+  data?: Record<string, unknown>;
+  /** hash of the previous entry ('' for the first) */
+  prevHash: string;
+  /** sha256 over the canonical entry without `hash` */
+  hash: string;
 }
 
 /** One row on the merry-go-round calendar. */
@@ -132,6 +194,8 @@ export interface CalendarSlot {
 export interface AppState {
   chamas: Chama[];
   activeChamaId: string | null;
+  /** Name recorded as the actor in the audit log for changes made on this device */
+  actorName?: string;
 }
 
 /** Read-only snapshot encoded into a share link (no backend). */
